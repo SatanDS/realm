@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="1.4.4"
+readonly SCRIPT_VERSION="1.4.5"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly CONFIG_DIR="/etc/port-traffic-dog"
@@ -20,7 +20,7 @@ readonly GREEN='\033[0;32m'
 readonly NC='\033[0m'
 readonly SHORT_CONNECT_TIMEOUT=5
 readonly SHORT_MAX_TIMEOUT=7
-readonly SCRIPT_URL="https://raw.githubusercontent.com/zywe03/realm-xwPF/main/port-traffic-dog.sh"
+readonly SCRIPT_URL="https://raw.githubusercontent.com/SatanDS/realm/main/port-traffic-dog.sh"
 readonly SHORTCUT_COMMAND="dog"
 
 detect_system() {
@@ -213,10 +213,15 @@ ensure_vps_port_config() {
 }
 
 setup_expiry_check_cron() {
-    local temp_cron=$(mktemp)
+    local temp_cron
+    temp_cron=$(mktemp) || return 1
     crontab -l 2>/dev/null | grep -v "# 端口流量狗截止日期检查" > "$temp_cron" || true
-    echo "5 0 * * * $SCRIPT_PATH --check-expiry >/dev/null 2>&1  # 端口流量狗截止日期检查" >> "$temp_cron"
-    crontab "$temp_cron" 2>/dev/null || true
+    printf '* * * * * "%s" --check-expiry-daily >/dev/null 2>&1  # 端口流量狗截止日期检查\n' "$SCRIPT_PATH" >> "$temp_cron"
+    if ! crontab "$temp_cron"; then
+        rm -f "$temp_cron"
+        echo "安装到期检查定时任务失败，请检查 crontab。" >&2
+        return 1
+    fi
     rm -f "$temp_cron"
 }
 
@@ -286,7 +291,9 @@ format_bytes() {
 }
 
 get_beijing_time() {
-    TZ='Asia/Shanghai' date "$@"
+    local timezone=Asia/Shanghai
+    [ -r /usr/share/zoneinfo/Asia/Shanghai ] || timezone=CST-8
+    TZ="$timezone" date "$@"
 }
 
 # jq 失败时不能把空临时文件 mv 成配置：调用点在 if / || 里时 set -e 被抑制，必须显式检查返回码
@@ -2384,7 +2391,7 @@ validate_expiry_date() {
     if ! [[ "$input" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
         return 1
     fi
-    date -d "$input" >/dev/null 2>&1 || return 1
+    get_beijing_time -d "$input" >/dev/null 2>&1 || return 1
     return 0
 }
 
@@ -2429,7 +2436,7 @@ set_port_expiry_date() {
     done
 
     while true; do
-        echo "为 $display_list 设置截止日期 (格式: YYYY-MM-DD，输入 0 取消截止限制):"
+        echo "为 $display_list 设置截止日期 (YYYY-MM-DD，上海时间当天 00:00 起阻断，输入 0 取消):"
         echo "(多端口分别设置请用逗号,分隔；输入单个值将应用到所有选择的端口):"
         read -p "截止日期: " expiry_input
 
@@ -2491,19 +2498,21 @@ apply_expiry_block() {
     local counter_key=$(get_counter_key "$port")
     local expiry_comment=$(get_expiry_name "$counter_key")
 
-    remove_expiry_block "$port"
-
+    [[ "$table_name" =~ ^[[:alnum:]_]+$ && "$family" =~ ^(inet|ip|ip6)$ &&
+        "$expiry_comment" =~ ^[[:alnum:]_]+$ ]] || return 1
+    local sel proto rules="" base="insert rule $family $table_name" action="drop comment \"$expiry_comment\""
     while IFS= read -r sel; do
         [ -z "$sel" ] && continue
-        nft insert rule $family $table_name input tcp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name input udp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward tcp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward udp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name output tcp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name output udp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward tcp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward udp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
+        [[ "$sel" =~ ^[0-9]+(-[0-9]+)?$ ]] || return 1
+        for proto in tcp udp; do
+            rules+="$base input $proto dport $sel $action
+$base forward $proto dport $sel $action
+$base output $proto sport $sel $action
+$base forward $proto sport $sel $action
+"
+        done
     done < <(port_selectors "$port")
+    [ -n "$rules" ] && nft -f - <<< "$rules"
 }
 
 remove_expiry_block() {
@@ -2516,28 +2525,27 @@ remove_expiry_block() {
     local counter_key=$(get_counter_key "$port")
     local expiry_comment=$(get_expiry_name "$counter_key")
 
-    local handles=()
-    mapfile -t handles < <(nft -a list table $family $table_name 2>/dev/null | \
-        grep "comment \"$expiry_comment\"" | \
-        sed -n 's/.*# handle \([0-9]\+\)$/\1/p' || true)
-
-    for handle in "${handles[@]}"; do
-        for chain in input output forward; do
-            if nft delete rule $family $table_name $chain handle $handle 2>/dev/null; then
-                break
-            fi
-        done
-    done
+    local table_dump handles chain handle
+    table_dump=$(nft -a list table "$family" "$table_name") || return 1
+    handles=$(awk -v tag="comment \"$expiry_comment\"" '
+        $1 == "chain" { chain=$2 }
+        index($0, tag) && $(NF-1) == "handle" { print chain, $NF }
+    ' <<< "$table_dump") || return 1
+    while read -r chain handle; do
+        [ -n "$handle" ] || continue
+        nft delete rule "$family" "$table_name" "$chain" handle "$handle" || return 1
+    done <<< "$handles"
 }
 
 check_and_apply_expiry() {
     local port=$1
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
-    local expire_date=$(jq -r ".ports.\"$port\".expiry.expire_date // empty" "$CONFIG_FILE" 2>/dev/null)
+    local expire_date
+    expire_date=$(jq -r --arg port "$port" '.ports[$port].expiry.expire_date // empty' "$CONFIG_FILE") || return 1
     if [ -z "$expire_date" ] || [ "$expire_date" = "null" ]; then
         remove_expiry_block "$port"
-        return 0
+        return $?
     fi
 
     local today_bj
@@ -2547,11 +2555,10 @@ check_and_apply_expiry() {
     local counter_key=$(get_counter_key "$port")
     local expiry_comment=$(get_expiry_name "$counter_key")
 
-    # 避免 grep -q 早退触发 nft SIGPIPE (pipefail 退出码 141)
     local is_blocked=false
-    local block_count
-    block_count=$(nft list table $family $table_name 2>/dev/null | grep -c "comment \"$expiry_comment\"" || true)
-    if [ "${block_count:-0}" -gt 0 ]; then
+    local table_dump
+    table_dump=$(nft list table "$family" "$table_name") || return 1
+    if [[ "$table_dump" == *"comment \"$expiry_comment\""* ]]; then
         is_blocked=true
     fi
 
@@ -2559,22 +2566,38 @@ check_and_apply_expiry() {
         if [ "$is_blocked" = true ]; then
             return 0
         fi
-        apply_expiry_block "$port"
+        apply_expiry_block "$port" || return 1
         log_notification "$(get_port_display_name "$port") 已达截止日期 ($expire_date)，连接已阻断"
     else
         if [ "$is_blocked" = true ]; then
-            remove_expiry_block "$port"
+            remove_expiry_block "$port" || return 1
             log_notification "$(get_port_display_name "$port") 截止日期已调整为 ($expire_date)，阻断已解除"
         fi
     fi
 }
 
 check_all_expiry() {
-    local active_ports=($(get_monitored_ports))
-    for port in "${active_ports[@]}"; do
-        check_and_apply_expiry "$port"
-    done
+    local ports port failed=0
+    ports=$(get_monitored_ports) || return 1
+    while IFS= read -r port; do
+        [ -n "$port" ] || continue
+        check_and_apply_expiry "$port" || failed=1
+    done <<< "$ports"
+    return "$failed"
 }
+
+# cron 每分钟唤醒，仅在上海日期改变后的首次成功检查记录日期，停机跨日也能补查。
+check_daily_expiry() (
+    local today stamp="$CONFIG_DIR/.expiry-checked-date"
+    today=$(get_beijing_time +%F) || return 1
+    if [ -r "$stamp" ] && [ "$(<"$stamp")" = "$today" ]; then return 0; fi
+    exec 6>"$CONFIG_DIR/.expiry-check.lock" || return 1
+    flock -n 6 || return 1
+    if [ -r "$stamp" ] && [ "$(<"$stamp")" = "$today" ]; then return 0; fi
+    ensure_monitoring_state || return 1
+    check_all_expiry || return 1
+    printf '%s\n' "$today" > "$stamp"
+)
 
 list_shaping_interfaces() {
     ls /sys/class/net | grep -v -E "^(lo|ifb|docker0|br-.*|veth.*|virbr.*|wg.*|tun.*|tap.*)$"
@@ -4007,6 +4030,10 @@ main() {
                 check_all_expiry
                 exit 0
                 ;;
+            --check-expiry-daily)
+                check_daily_expiry
+                exit 0
+                ;;
             --reset-port)
                 if [ $# -lt 2 ]; then
                     echo -e "${RED}错误：--reset-port 需要指定端口号${NC}"
@@ -4087,7 +4114,8 @@ main() {
                 echo "  --reset-port PORT         重置指定监控项流量（支持端口/端口段/端口组）"
                 echo "  --collect-vps-traffic     采集整机流量(整机流量监控用)"
                 echo "  --restore-monitoring      重建丢失的监控规则(开机自恢复用)"
-                echo "  --check-expiry            检查端口截止日期并阻断到期端口(每日cron用)"
+                echo "  --check-expiry            立即按上海日期检查到期端口"
+                echo "  --check-expiry-daily      跨上海日期时自动补查（cron 用）"
                 echo
                 echo -e "${GREEN}快捷命令: $SHORTCUT_COMMAND${NC}"
                 exit 1

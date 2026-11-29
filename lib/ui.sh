@@ -21,8 +21,8 @@ _update_sub_script() {
 
     local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT \
         "$script_url" 2>/dev/null | \
-        grep -E '^SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
-    local local_ver=$(grep -E '^SCRIPT_VERSION=' "$target_path" 2>/dev/null | head -1 | cut -d'"' -f2)
+        grep -E '^(readonly )?SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
+    local local_ver=$(grep -E '^(readonly )?SCRIPT_VERSION=' "$target_path" 2>/dev/null | head -1 | cut -d'"' -f2)
 
     if version_is_newer "$remote_ver" "$local_ver"; then
         echo -e "${GREEN}发现${display_name}新版本: ${local_ver:-无} → ${remote_ver}，正在更新...${NC}"
@@ -468,18 +468,12 @@ failover_management_menu() {
 }
 
 port_traffic_dog_menu() {
-    local script_url="https://raw.githubusercontent.com/zywe03/realm-xwPF/main/port-traffic-dog.sh"
+    local script_url="${REPO_RAW_URL}/port-traffic-dog.sh"
     local dog_script="/usr/local/bin/port-traffic-dog.sh"
 
-    if [[ ! -f "$dog_script" || ! -x "$dog_script" ]]; then
-        echo -e "${GREEN}正在下载端口流量狗脚本...${NC}"
-        mkdir -p "$(dirname "$dog_script")"
-        if ! download_from_sources "$script_url" "$dog_script"; then
-            echo -e "${RED}无法下载端口流量狗脚本，请检查网络连接${NC}"
-            read -p "按回车键返回主菜单..."
-            return 1
-        fi
-        chmod +x "$dog_script"
+    if ! _update_sub_script "$script_url" "$dog_script" "端口流量狗"; then
+        read -p "按回车键返回主菜单..."
+        return 1
     fi
 
     echo -e "${BLUE}启动端口流量狗...${NC}"

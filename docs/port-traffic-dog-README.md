@@ -41,7 +41,7 @@
 - **流量配额**：基于 `nftables quota` 的月度流量配额（支持 MB/GB/TB）
 - **自动重置**：端口可配置每月流量自动重置（默认每月 1 日，支持 1–31 日自定义）
 - **超限阻断**：流量超限后自动阻断，支持手动重置恢复
-- **截止日期**：支持为端口/端口组设置最终到期日（`YYYY-MM-DD`），到期后内核自动阻断连接，延期或设为 0 取消后自动恢复
+- **截止日期**：端口或端口组在截止日（`YYYY-MM-DD`）的上海时间 00:00 起到期。定时任务每分钟检查上海日期，跨日或停机恢复后自动补查。延期或设为 0 会解除到期阻断。
 - **整机配额告警**：整机流量配额与端口同路径设置，超限以标签与推送预警提示，不阻断整机流量（防止误判断 SSH）
 
 ### 数据与记录
@@ -68,13 +68,13 @@
 ### 方式一：直接安装
 
 ```bash
-wget -O port-traffic-dog.sh https://raw.githubusercontent.com/zywe03/realm-xwPF/main/port-traffic-dog.sh && chmod +x port-traffic-dog.sh && ./port-traffic-dog.sh
+wget -O port-traffic-dog.sh https://raw.githubusercontent.com/SatanDS/realm/main/port-traffic-dog.sh && chmod +x port-traffic-dog.sh && ./port-traffic-dog.sh
 ```
 
 ### 方式二：使用加速源
 
 ```bash
-wget -O port-traffic-dog.sh https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main/port-traffic-dog.sh && chmod +x port-traffic-dog.sh && ./port-traffic-dog.sh
+wget -O port-traffic-dog.sh https://v6.gh-proxy.org/https://raw.githubusercontent.com/SatanDS/realm/main/port-traffic-dog.sh && chmod +x port-traffic-dog.sh && ./port-traffic-dog.sh
 ```
 
 若加速源失效，可多次重试或更换其他具有内置加速功能的代理源
