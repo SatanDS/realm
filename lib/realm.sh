@@ -1,7 +1,7 @@
 svc_start()        { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-service realm start;   else systemctl start realm;   fi; }
 svc_stop()         { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-service realm stop;    else systemctl stop realm;    fi; }
 svc_restart()      { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-service realm restart; else systemctl restart realm; fi; }
-svc_enable()       { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-update add realm default >/dev/null 2>&1; else systemctl enable realm >/dev/null 2>&1;  fi; }
+svc_enable()       { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-update add realm default; else systemctl enable realm; fi; }
 svc_disable()      { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-update del realm default >/dev/null 2>&1; else systemctl disable realm >/dev/null 2>&1; fi; }
 svc_daemon_reload() { [ "$INIT_SYSTEM" = "systemd" ] && systemctl daemon-reload; }
 svc_is_active() {
@@ -107,6 +107,56 @@ realm_service_installed() {
     fi
 }
 
+config_has_no_endpoints() {
+    [ -f "$CONFIG_PATH" ] && jq -e '.endpoints == []' "$CONFIG_PATH" >/dev/null
+}
+
+managed_systemd_service() {
+    [ "$INIT_SYSTEM" = systemd ] && [ -f "$SYSTEMD_PATH" ] && [ ! -L "$SYSTEMD_PATH" ] &&
+        grep -Fxq 'Description=realm-xwpf' "$SYSTEMD_PATH" &&
+        grep -Fxq "ExecStart=$REALM_PATH -c $CONFIG_PATH" "$SYSTEMD_PATH"
+}
+
+wait_for_rules() {
+    local state
+    state=$(svc_status_text) || :
+    case "$state" in
+        active|activating|reloading|deactivating|failed)
+            svc_stop || return 1
+            ;;
+        inactive) ;;
+        *) svc_status_detail >&2; return 1 ;;
+    esac
+    if [ "$INIT_SYSTEM" = systemd ] && [[ "$state" == failed || "$state" == activating ]]; then
+        systemctl reset-failed realm || return 1
+    fi
+    echo "Realm 已安装，等待添加转发规则。输入 realm，选择 2 添加规则。"
+}
+
+check_installed_service() {
+    if ! realm_service_installed; then
+        initialize_realm_service
+    elif managed_systemd_service; then
+        local state
+        if grep -Fxq 'Restart=always' "$SYSTEMD_PATH"; then
+            if config_has_no_endpoints && [ "$(svc_enabled_text)" = disabled ]; then
+                svc_enable || return 1
+            fi
+            sed -i 's/^Restart=always$/Restart=on-failure/' "$SYSTEMD_PATH" &&
+                systemctl daemon-reload || return 1
+        fi
+        if config_has_no_endpoints; then
+            wait_for_rules
+        else
+            state=$(svc_status_text) || :
+            if [ "$state" = failed ]; then
+                svc_status_detail >&2
+                return 1
+            fi
+        fi
+    fi
+}
+
 compare_and_ask_update() {
     local current_version="$1"
     local latest_version="$2"
@@ -167,10 +217,8 @@ install_realm() (
             latest_version=$(get_latest_realm_version)
 
             if ! compare_and_ask_update "$current_version" "$latest_version"; then
-                if ! realm_service_installed; then
-                    start_empty_service || return 1
-                fi
-                return 0
+                check_installed_service
+                return $?
             fi
         fi
     else
@@ -272,12 +320,14 @@ install_realm() (
     fi
     replace_started=true
     mv -fT -- "$candidate" "$REALM_PATH" || return 1
-    if [ "$service_was_running" = true ]; then
+    if managed_systemd_service && config_has_no_endpoints; then
+        check_installed_service || return 1
+    elif [ "$service_was_running" = true ]; then
         svc_start && svc_is_active || return 1
     elif realm_service_installed; then
         echo -e "${BLUE}已更新程序，服务保持停止。${NC}"
     else
-        start_empty_service || return 1
+        initialize_realm_service || return 1
     fi
 )
 
@@ -608,7 +658,7 @@ SVCEOF
         chmod +x /etc/init.d/realm || return 1
     else
         echo -e "${YELLOW}正在生成 systemd 服务文件...${NC}"
-        # Restart=always 覆盖所有崩溃路径；手动 stop 设 forbid_restart，always 也尊重，不影响菜单停止/重启
+        # 没有端点时 realm 正常退出，只在异常退出时重启。
         # StartLimitBurst/Interval 为 [Unit] 段熔断：60s 内 5 次启动超限即进 failed 停止，防配置错误无限刷屏
         cat > "$SYSTEMD_PATH" <<EOF || return 1
 [Unit]
@@ -620,7 +670,7 @@ StartLimitBurst=5
 [Service]
 Type=simple
 ExecStart=${REALM_PATH} -c ${CONFIG_PATH}
-Restart=always
+Restart=on-failure
 RestartSec=3s
 
 [Install]
@@ -633,15 +683,22 @@ EOF
     fi
 }
 
-# 启动空服务（让脚本能识别已安装状态）
-start_empty_service() {
+initialize_realm_service() {
     echo -e "${YELLOW}正在初始化配置以完成安装...${NC}"
 
     mkdir -p "$CONFIG_DIR" || return 1
     if [ ! -e "$CONFIG_PATH" ] && [ ! -L "$CONFIG_PATH" ]; then
         (set -C; printf '{\n    "endpoints": []\n}\n' > "$CONFIG_PATH") || return 1
     fi
-    generate_service_file && svc_enable && svc_start && svc_is_active
+    generate_service_file || return 1
+    svc_enable || { echo "设置 Realm 开机启动失败。" >&2; return 1; }
+    if config_has_no_endpoints; then
+        wait_for_rules
+    elif ! svc_start || ! svc_is_active; then
+        echo "Realm 启动失败，请检查下列服务状态。" >&2
+        svc_status_detail >&2
+        return 1
+    fi
 }
 
 smart_install() {
@@ -709,7 +766,11 @@ service_restart() {
         return 1
     fi
 
-    if svc_restart; then
+    if config_has_no_endpoints; then
+        wait_for_rules
+        return $?
+    fi
+    if svc_restart && svc_is_active; then
         echo -e "${GREEN}✓ Realm 服务重启成功${NC}"
     else
         echo -e "${RED}✗ Realm 服务重启失败${NC}"
