@@ -9,13 +9,13 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 WHITE='\033[1;37m'
 NC='\033[0m'
-SCRIPT_VERSION="1.1.1"
+SCRIPT_VERSION="1.1.2"
 
 get_gmt8_time() {
     TZ='GMT-8' date "$@"
 }
 
-# 规则ID生成器（临时使用，最终由主脚本重排序）
+# 导入预览使用连续的规则 ID。
 generate_rule_id() {
     local existing_count=$(ls -1 "$OUTPUT_DIR"/rule-*.conf 2>/dev/null | wc -l)
     echo $((existing_count + 1))
@@ -45,12 +45,12 @@ if ! pwd >/dev/null 2>&1; then
     cd /tmp
 fi
 
-read -p "请输入配置文件的完整路径：" CONFIG_FILE
+read -r -p "请输入配置文件的路径（回车取消）: " CONFIG_FILE
 echo ""
 
 if [ -z "$CONFIG_FILE" ]; then
     echo -e "${BLUE}已取消操作${NC}"
-    exit 1
+    exit 0
 fi
 
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -64,8 +64,8 @@ if [ "$file_ext" != "json" ] && [ "$file_ext" != "toml" ]; then
     exit 1
 fi
 
-OUTPUT_DIR="/tmp/realm_import_$$"
-mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$OUTPUT_DIR"' EXIT
 
 echo -e "${YELLOW}正在识别配置文件...${NC}"
 
@@ -533,50 +533,63 @@ for rule_file in "$OUTPUT_DIR"/rule-*.conf; do
 done
 echo ""
 
-echo -e "${RED}警告: 导入操作将清空现有规则并导入新配置！${NC}"
-echo -e "${YELLOW}这是初始化导入，会删除所有现有的转发规则${NC}"
-echo ""
-read -p "确认清空现有规则并导入新配置？(y/n): " confirm
-if ! echo "$confirm" | grep -qE "^[Yy]$"; then
+echo -e "${YELLOW}将用以上 $rule_count 条规则替换现有转发规则，并重启 Realm 服务。${NC}"
+read -r -p "确认替换并应用？[y/N]: " confirm
+if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
     echo -e "${BLUE}已取消导入操作${NC}"
-    rm -rf "$OUTPUT_DIR"
-    exit 1
+    exit 0
 fi
-
-echo ""
-echo -e "${YELLOW}正在清空现有规则...${NC}"
 
 if [ -d "$RULES_DIR" ]; then
-    rm -rf "$RULES_DIR"/*
-    echo -e "${GREEN}✓${NC} 已清空现有规则"
+    RULES_DIR=$(cd -P -- "$RULES_DIR" && pwd) || exit 1
 fi
-
-mkdir -p "$RULES_DIR"
-
-echo -e "${YELLOW}正在导入新配置...${NC}"
-
-imported_count=0
-for rule_file in "$OUTPUT_DIR"/rule-*.conf; do
-    if [ -f "$rule_file" ]; then
-        rule_name=$(basename "$rule_file")
-        cp "$rule_file" "$RULES_DIR/"
-        imported_count=$((imported_count + 1))
-        echo -e "${GREEN}✓${NC} 导入规则文件: $rule_name"
-    fi
-done
-
-rm -rf "$OUTPUT_DIR"
-
-if [ $imported_count -gt 0 ]; then
-    echo -e "${GREEN}✓ realm配置导入成功，共导入 $imported_count 个规则${NC}"
-    echo ""
-    echo -e "${YELLOW}正在重启服务并优化规则排序...${NC}"
-
-    pf --restart-service
-
-    echo -e "${GREEN}✓ 配置导入和优化完成${NC}"
-    exit 0
-else
-    echo -e "${RED}✗ 配置导入失败${NC}"
+parent_dir=$(dirname -- "$RULES_DIR")
+mkdir -p -- "$parent_dir" || exit 1
+work_dir="$parent_dir/.$(basename -- "$RULES_DIR").import"
+if ! (umask 077 && mkdir -- "$work_dir"); then
+    echo "无法创建 $work_dir，请检查权限、正在运行或中断的导入任务。" >&2
     exit 1
 fi
+
+# 工作目录同时充当互斥锁；旧目录在新规则生效后才能删除。
+applied=false
+restart_attempted=false
+finish_import() {
+    local result=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    rm -rf -- "$OUTPUT_DIR"
+    if [ "$applied" = false ] && [ -d "$work_dir/old" ]; then
+        if { [ ! -e "$RULES_DIR" ] || mv -T -- "$RULES_DIR" "$work_dir/rejected"; } &&
+           mv -T -- "$work_dir/old" "$RULES_DIR"; then
+            echo "已恢复原规则。" >&2
+            if [ "$restart_attempted" = true ]; then
+                realm --restart-service || echo "原规则已恢复，服务未能重启，请检查服务日志。" >&2
+            fi
+        else
+            echo "自动恢复失败，原规则保存在 $work_dir/old，请检查后恢复。" >&2
+            exit 1
+        fi
+    fi
+    rm -rf -- "$work_dir"
+    exit "$result"
+}
+trap finish_import EXIT
+trap 'exit 1' HUP INT TERM
+
+mkdir -p -- "$RULES_DIR" || exit 1
+cp -a -- "$RULES_DIR" "$work_dir/new" || exit 1
+for rule_file in "$work_dir/new"/rule-*.conf; do
+    if [[ ${rule_file##*/} =~ ^rule-[0-9]+\.conf$ ]]; then
+        rm -f -- "$rule_file" || exit 1
+    fi
+done
+cp -- "$OUTPUT_DIR"/rule-*.conf "$work_dir/new/" || exit 1
+mv -T -- "$RULES_DIR" "$work_dir/old" || exit 1
+mv -T -- "$work_dir/new" "$RULES_DIR" || exit 1
+
+restart_attempted=true
+echo -e "${YELLOW}正在重启服务以应用新规则...${NC}"
+realm --restart-service || { echo "应用新规则失败，正在恢复。" >&2; exit 1; }
+applied=true
+echo -e "${GREEN}已导入 $rule_count 条规则并重启服务。${NC}"

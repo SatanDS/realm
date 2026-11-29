@@ -82,15 +82,21 @@ Completed: 2025-08-28 20:12:29 | Source: https://github.com/zywe03/realm-xwPF
 ### One-Click Install
 
 ```bash
-wget -qO- https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
+wget -qO- https://raw.githubusercontent.com/SatanDS/realm/main/xwPF.sh | sudo bash -s install
 ```
 
 ### Behind a Restricted Network? Use an Accelerated Mirror
 
 ```bash
-wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
+wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/SatanDS/realm/main/xwPF.sh | sudo bash -s install
 ```
 If the mirror is down, retry a few times or switch to another proxy with built-in acceleration.
+
+### Install from a Local Checkout
+
+On Linux, run `sudo bash ./xwPF.sh install` from the repository directory.
+
+After installation, run `realm` as root to open the management menu. Use `realm --version` to check the forwarding binary's version or `realm -c /path/to/config` to start forwarding with a configuration file.
 
 ## Offline Installation (No Internet Access)
 
@@ -101,8 +107,8 @@ For servers with absolutely no network connectivity.
 
 **1. Download the following files on a machine that does have internet access**
 
-- **Main script**: [xwPF.sh](https://github.com/zywe03/realm-xwPF/raw/main/xwPF.sh)
-- **Module files** (all required): https://github.com/zywe03/realm-xwPF/tree/main/lib
+- **Main script**: [xwPF.sh](https://github.com/SatanDS/realm/raw/main/xwPF.sh)
+- **Module files** (all required): https://github.com/SatanDS/realm/tree/main/lib
 
 - **Realm binary** (pick the one matching your architecture):
 
@@ -128,17 +134,15 @@ For servers with absolutely no network connectivity.
 └── realm-xxx.tar.gz
 ```
 
-**3. Run the offline installation**
+**3. Run the offline installation as root**
 
 ```bash
 chmod +x /usr/local/bin/xwPF.sh
-ln -sf /usr/local/bin/xwPF.sh /usr/local/bin/pf
-bash /usr/local/bin/xwPF.sh
+bash /usr/local/bin/xwPF.sh setup-shortcut
+realm
 ```
 
-Select **1. Install & Configure**, then:
-1. When prompted **Update script? (y/N):** → Press Enter to skip (cannot update offline)
-2. When prompted **Enter full path for offline Realm installation (press Enter to download automatically):** → Provide the full path to the Realm tarball
+Select **1. Install or update**. Press Enter to skip a script update if prompted. At the package prompt, enter the path to the local Realm tarball or type `q` to cancel.
 
 </details>
 
@@ -319,15 +323,15 @@ All dependencies are **native Linux lightweight tools** — keeping the system c
 ```
 System Files
 ├── /usr/local/bin/
-│   ├── realm                    # Realm binary
+│   ├── realm                    # Opens the menu and supports native Realm flags
 │   ├── xwPF.sh                  # Management script entry point
-│   ├── lib/                     # Module directory
-│   │   ├── core.sh              # Core utilities (system detection / deps / network / validation)
-│   │   ├── rules.sh             # Rule management (CRUD / load balancing / weights)
-│   │   ├── server.sh            # Server config (relay & exit interaction / MPTCP management)
-│   │   ├── realm.sh             # Realm install / config generation / service management
-│   │   └── ui.sh                # Interactive menu / status display / uninstall
-│   └── pf                       # Quick-launch shortcut
+│   └── lib/
+│       ├── realm                # Realm forwarding binary
+│       ├── core.sh              # Core utilities (system detection / deps / network / validation)
+│       ├── rules.sh             # Rule management (CRUD / load balancing / weights)
+│       ├── server.sh            # Server config (relay & exit interaction / MPTCP management)
+│       ├── realm.sh             # Realm install / config generation / service management
+│       └── ui.sh                # Interactive menu / status display / uninstall
 │
 ├── /etc/realm/                  # Realm configuration directory
 │   ├── manager.conf             # State management file

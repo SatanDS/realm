@@ -452,7 +452,7 @@ if [ "$config_changed" = true ]; then
     echo "$(date '+%Y-%m-%d %H:%M:%S') [CONFIG] 检测到节点状态变化，正在更新配置..."
 
     # 直接调用主脚本的重启接口
-    pf --restart-service >/dev/null 2>&1
+    realm --restart-service >/dev/null 2>&1
 
     echo "$(date '+%Y-%m-%d %H:%M:%S') [CONFIG] 配置更新完成"
 fi
@@ -582,7 +582,7 @@ show_help() {
 restart_realm_service() {
     echo -e "${BLUE}调用主脚本的重启接口...${NC}"
 
-    pf --restart-service
+    realm --restart-service
 }
 
 main() {

@@ -99,20 +99,11 @@ get_latest_realm_version() {
     echo "$latest_version"
 }
 
-restart_realm_service() {
-    local was_running="$1"
-    local is_update="${2:-false}"  # 是否为更新场景
-
-    if [ "$was_running" = true ] || [ "$is_update" = true ]; then
-        echo -e "${YELLOW}正在启动realm服务...${NC}"
-        if svc_start >/dev/null 2>&1; then
-            echo -e "${GREEN}✓ realm服务已启动${NC}"
-        else
-            echo -e "${YELLOW}服务启动失败，尝试重新初始化...${NC}"
-            start_empty_service
-        fi
+realm_service_installed() {
+    if [ "$INIT_SYSTEM" = openrc ]; then
+        [ -f /etc/init.d/realm ]
     else
-        start_empty_service
+        [ -f "$SYSTEMD_PATH" ] || systemctl cat realm.service >/dev/null 2>&1
     fi
 }
 
@@ -132,12 +123,13 @@ compare_and_ask_update() {
         latest_version="v$latest_version"
     fi
 
-    if [ "$current_ver" = "$latest_version" ]; then
-        echo -e "${GREEN}✓ 当前版本已是最新版本${NC}"
+    if ! version_is_newer "$latest_version" "$current_ver"; then
+        echo -e "${GREEN}✓ 当前版本 $current_ver 无需更新${NC}"
         return 1
     else
         echo -e "${YELLOW}发现新版本: ${current_ver} → ${latest_version}${NC}"
-        read -p "是否更新到最新版本？(y/n) [默认: n]: " update_choice
+        local update_choice
+        read -r -p "是否更新到最新版本？(y/n) [默认: n]: " update_choice
         if [[ ! "$update_choice" =~ ^[Yy]$ ]]; then
             echo -e "${BLUE}使用现有的 realm 安装${NC}"
             return 1
@@ -147,40 +139,22 @@ compare_and_ask_update() {
     fi
 }
 
-safe_stop_realm_service() {
-    local service_was_running=false
-
-    if svc_is_active; then
-        echo -e "${BLUE}检测到realm服务正在运行，正在停止服务...${NC}" >&2
-        if svc_stop >/dev/null 2>&1; then
-            echo -e "${GREEN}✓ realm服务已停止${NC}" >&2
-            service_was_running=true
-        else
-            echo -e "${RED}✗ 停止realm服务失败，已中止更新，请检查服务状态${NC}" >&2
-            return 1
-        fi
-    fi
-
-    echo "$service_was_running"
-}
-
-install_realm() {
+install_realm() (
     echo -e "${GREEN}正在检查 realm 安装状态...${NC}"
 
     local virt_env=$(detect_virtualization)
     echo -e "${BLUE}检测到虚拟化环境: ${GREEN}${virt_env}${NC}"
 
-    if [ -f "${REALM_PATH}" ] && [ -x "${REALM_PATH}" ]; then
-        if ! ${REALM_PATH} --help >/dev/null 2>&1; then
+    local latest_version=""
+    if [ -f "$REALM_PATH" ] && [ -x "$REALM_PATH" ]; then
+        if ! "$REALM_PATH" --help >/dev/null 2>&1; then
             echo -e "${YELLOW}检测到 realm 文件存在但可能已损坏，将重新安装...${NC}"
-            # 损坏重装同样需要版本号，否则下载 URL 缺版本段而 404
-            LATEST_VERSION=$(get_latest_realm_version)
         else
             local current_version=""
             local version_output=""
-            if version_output=$(${REALM_PATH} --version 2>&1); then
+            if version_output=$("$REALM_PATH" --version 2>&1); then
                 current_version="$version_output"
-            elif version_output=$(${REALM_PATH} -v 2>&1); then
+            elif version_output=$("$REALM_PATH" -v 2>&1); then
                 current_version="$version_output"
             else
                 current_version="realm (版本检查失败，可能架构不匹配)"
@@ -190,29 +164,36 @@ install_realm() {
             echo -e "${GREEN}✓ 检测到已安装的 realm: ${current_version}${NC}"
             echo ""
 
-            LATEST_VERSION=$(get_latest_realm_version)
+            latest_version=$(get_latest_realm_version)
 
-            if ! compare_and_ask_update "$current_version" "$LATEST_VERSION"; then
+            if ! compare_and_ask_update "$current_version" "$latest_version"; then
+                if ! realm_service_installed; then
+                    start_empty_service || return 1
+                fi
                 return 0
             fi
         fi
     else
         echo -e "${YELLOW}未检测到 realm 安装，开始下载安装...${NC}"
 
-        LATEST_VERSION=$(get_latest_realm_version)
     fi
 
-    local download_file=""
-    read -p "离线安装realm输入完整路径(回车默认自动下载): " local_package_path
-    
-    if [ -n "$local_package_path" ] && [ -f "$local_package_path" ]; then
+    local download_file local_package_path
+    IFS= read -r -p "输入本地安装包路径，回车在线下载，q 取消: " local_package_path || local_package_path=""
+    while [ -n "$local_package_path" ] && [ ! -f "$local_package_path" ]; do
+        [[ "$local_package_path" = [Qq] ]] && return 2
+        echo -e "${YELLOW}找不到安装包: $local_package_path${NC}"
+        IFS= read -r -p "重新输入路径，回车在线下载，q 取消: " local_package_path || return 2
+    done
+
+    local work_dir
+    work_dir=$(mktemp -d "${REALM_PATH%/*}/.realm-install.XXXXXX") || return 1
+    trap 'rm -rf -- "$work_dir"' EXIT
+    if [ -n "$local_package_path" ]; then
         echo -e "${GREEN}✓ 使用本地文件: $local_package_path${NC}"
         download_file="$local_package_path"
     else
-        if [ -n "$local_package_path" ]; then
-            echo -e "${RED}✗ 文件不存在，继续在线下载${NC}"
-        fi
-        
+        local ARCH DOWNLOAD_URL
         ARCH=$(uname -m)
         # 使用 musl 静态二进制：避免构建环境 glibc 不兼容
         case $ARCH in
@@ -231,61 +212,85 @@ install_realm() {
             *)
                 echo -e "${RED}不支持的CPU架构: ${ARCH}${NC}"
                 echo -e "${YELLOW}支持的架构: x86_64, aarch64, armv7l${NC}"
-                exit 1
+                return 1
                 ;;
         esac
 
-        DOWNLOAD_URL="https://github.com/zhboner/realm/releases/download/${LATEST_VERSION}/realm-${ARCH}.tar.gz"
+        [ -n "$latest_version" ] || latest_version=$(get_latest_realm_version)
+        DOWNLOAD_URL="https://github.com/zhboner/realm/releases/download/${latest_version}/realm-${ARCH}.tar.gz"
         echo -e "${BLUE}目标文件: realm-${ARCH}.tar.gz${NC}"
 
-        local file_path="$(pwd)/realm.tar.gz"
-        if download_from_sources "$DOWNLOAD_URL" "$file_path"; then
-            echo -e "${GREEN}✓ 下载成功: ${file_path}${NC}"
-            download_file="$file_path"
-        else
+        download_file="$work_dir/download.tar.gz"
+        if ! download_from_sources "$DOWNLOAD_URL" "$download_file"; then
             echo -e "${RED}✗ 下载失败${NC}"
-            exit 1
+            return 1
         fi
     fi
 
-    echo -e "${YELLOW}正在解压安装...${NC}"
+    echo -e "${YELLOW}正在校验安装包...${NC}"
+    local candidate="$work_dir/realm" previous="$work_dir/previous"
+    if ! { tar -xzOf "$download_file" realm > "$candidate" 2>/dev/null ||
+           tar -xzOf "$download_file" ./realm > "$candidate" 2>/dev/null; } ||
+       [ ! -s "$candidate" ] || ! chmod 755 "$candidate" || ! "$candidate" --help >/dev/null 2>&1; then
+        echo -e "${RED}安装包损坏、缺少 realm 或与当前系统不兼容，请检查文件和 CPU 架构。${NC}"
+        return 1
+    fi
 
-    # 不能写成 local x=$(...)：local 的返回码会覆盖函数退出码，停止失败会被当成成功继续覆盖二进制
-    local service_was_running
-    service_was_running=$(safe_stop_realm_service) || return 1
-
-    local work_dir=$(dirname "$download_file")
-    local archive_name=$(basename "$download_file")
-
-    if (cd "$work_dir" && tar -xzf "$archive_name" && cp realm ${REALM_PATH} && chmod +x ${REALM_PATH}); then
-        echo -e "${GREEN}✓ realm 安装成功${NC}"
-        
-        # 只删除自动下载的文件，保留用户提供的本地文件
-        if [ -z "$local_package_path" ]; then
-            rm -f "$download_file"
+    if [ -f "$REALM_PATH" ]; then
+        cp -p -- "$REALM_PATH" "$previous" || return 1
+    fi
+    local service_was_running=false replace_started=false
+    finish_realm_install() {
+        local status=$?
+        trap '' INT TERM HUP
+        if [ "$status" -ne 0 ]; then
+            if [ "$replace_started" = true ] && [ -f "$previous" ]; then
+                if ! mv -fT -- "$previous" "$REALM_PATH"; then
+                    echo -e "${RED}恢复旧程序失败，备份保存在 $previous${NC}" >&2
+                    return 1
+                fi
+                echo -e "${YELLOW}更新未完成，已恢复旧版程序。${NC}" >&2
+            fi
+            if [ "$service_was_running" = true ]; then
+                if ! svc_is_active; then
+                    svc_start && svc_is_active || echo -e "${RED}恢复服务失败，请查看 Realm 服务日志。${NC}" >&2
+                elif [ "$replace_started" = true ]; then
+                    svc_restart && svc_is_active || echo -e "${RED}重启旧版程序失败，请查看 Realm 服务日志。${NC}" >&2
+                fi
+            fi
         fi
-        rm -f "${work_dir}/realm"
-
-        restart_realm_service "$service_was_running" true
+        rm -rf -- "$work_dir"
+    }
+    trap finish_realm_install EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if svc_is_active; then
+        service_was_running=true
+        echo -e "${BLUE}安装包校验通过，正在停止服务以更新程序...${NC}"
+        svc_stop || { echo -e "${RED}停止服务失败，已中止更新。${NC}"; return 1; }
+    fi
+    replace_started=true
+    mv -fT -- "$candidate" "$REALM_PATH" || return 1
+    if [ "$service_was_running" = true ]; then
+        svc_start && svc_is_active || return 1
+    elif realm_service_installed; then
+        echo -e "${BLUE}已更新程序，服务保持停止。${NC}"
     else
-        echo -e "${RED}✗ 安装失败${NC}"
-        exit 1
+        start_empty_service || return 1
     fi
-}
+)
 
 # 从规则生成endpoints配置（支持负载均衡合并和故障转移）
 generate_endpoints_from_rules() {
     local endpoints=""
-    local count=0
 
     if [ ! -d "$RULES_DIR" ]; then
         return 0
     fi
 
-    reorder_rule_ids
-
     declare -A health_status
-    local health_status_file="/etc/realm/health/health_status.conf"
+    local health_status_file="$HEALTH_STATUS_FILE"
 
     if [ -f "$health_status_file" ]; then
         while read -r line; do
@@ -302,7 +307,6 @@ generate_endpoints_from_rules() {
     fi
 
     declare -A port_groups
-    declare -A port_configs
     declare -A port_weights
     declare -A port_roles
     declare -A port_protocols
@@ -310,27 +314,26 @@ generate_endpoints_from_rules() {
     declare -A port_rule_files
     for rule_file in "${RULES_DIR}"/rule-*.conf; do
         if [ -f "$rule_file" ]; then
-            if read_rule_file "$rule_file" && [ "$ENABLED" = "true" ]; then
+            read_rule_file "$rule_file" || { echo "无法读取规则 $rule_file" >&2; return 1; }
+            if [ "$ENABLED" = "true" ]; then
                 local port_key="$LISTEN_PORT"
                 local rule_protocol="${PROTOCOL:-both}"
+                if ! validate_port "$port_key"; then
+                    echo "$rule_file 的监听端口无效：$port_key" >&2
+                    return 1
+                fi
 
-                if [ -z "${port_configs[$port_key]}" ]; then
+                if [ -z "${port_rule_files[$port_key]}" ]; then
                     port_protocols[$port_key]="$rule_protocol"
-                    local default_listen_ip
-                    if [ "$RULE_ROLE" = "2" ]; then
-                        default_listen_ip="::"
-                    else
-                        default_listen_ip="${NAT_LISTEN_IP:-::}"
-                    fi
-                    port_configs[$port_key]="$SECURITY_LEVEL|$TLS_SERVER_NAME|$TLS_CERT_PATH|$TLS_KEY_PATH|$BALANCE_MODE|${LISTEN_IP:-$default_listen_ip}|$THROUGH_IP|$WS_PATH|$WS_HOST"
+                    port_rule_files[$port_key]="$rule_file"
                     port_weights[$port_key]="$WEIGHTS"
                     port_roles[$port_key]="$RULE_ROLE"
                 elif [ "${port_roles[$port_key]}" != "$RULE_ROLE" ]; then
-                    echo -e "${YELLOW}警告: 端口 $port_key 已被角色 ${port_roles[$port_key]} 的规则占用，跳过角色 $RULE_ROLE 的规则${NC}" >&2
-                    continue
+                    echo "端口 $port_key 的规则角色冲突，请检查 $rule_file" >&2
+                    return 1
                 elif [ "${port_protocols[$port_key]}" != "$rule_protocol" ]; then
-                    echo -e "${YELLOW}警告: 端口 $port_key 协议为 ${port_protocols[$port_key]}，跳过协议 $rule_protocol 的规则${NC}" >&2
-                    continue
+                    echo "端口 $port_key 的规则协议冲突，请检查 $rule_file" >&2
+                    return 1
                 fi
 
                 local targets_to_add=""
@@ -357,23 +360,22 @@ generate_endpoints_from_rules() {
                     fi
                 fi
 
-                if [ -n "$targets_to_add" ]; then
-                    IFS=',' read -ra target_list <<< "$targets_to_add"
-                    for target in "${target_list[@]}"; do
-                        target=$(echo "$target" | xargs)  # 去除空格
-                        if ! list_contains "${port_groups[$port_key]}" "$target"; then
-                            if [ -z "${port_groups[$port_key]}" ]; then
-                                port_groups[$port_key]="$target"
-                            else
-                                port_groups[$port_key]="${port_groups[$port_key]},$target"
-                            fi
-                        fi
-                    done
+                if [ -z "$targets_to_add" ]; then
+                    echo "$rule_file 缺少转发目标" >&2
+                    return 1
                 fi
-
-                if [ -z "${port_rule_files[$port_key]}" ]; then
-                    port_rule_files[$port_key]="$rule_file"
-                fi
+                IFS=',' read -ra target_list <<< "$targets_to_add"
+                for target in "${target_list[@]}"; do
+                    target="${target#"${target%%[![:space:]]*}"}"
+                    target="${target%"${target##*[![:space:]]}"}"
+                    if [[ "$target" != *:* || -z "${target%:*}" ]] || ! validate_port "${target##*:}"; then
+                        echo "$rule_file 的目标地址或端口无效：$target" >&2
+                        return 1
+                    fi
+                    if ! list_contains "${port_groups[$port_key]}" "$target"; then
+                        port_groups[$port_key]="${port_groups[$port_key]:+${port_groups[$port_key]},}$target"
+                    fi
+                done
             fi
         fi
     done
@@ -449,175 +451,63 @@ generate_endpoints_from_rules() {
     done
 
     for port_key in "${!port_groups[@]}"; do
-        if [ $count -gt 0 ]; then
-            endpoints="$endpoints,"
+        read_rule_file "${port_rule_files[$port_key]}" || return 1
+        local listen_ip="${LISTEN_IP:-::}" listen_interface="" through_key="" transport
+        [ "$RULE_ROLE" = 1 ] && listen_ip="${LISTEN_IP:-${NAT_LISTEN_IP:-::}}"
+        if [[ "$listen_ip" == \[*:*\] ]]; then listen_ip="${listen_ip:1:-1}"; fi
+        if ! validate_ip "$listen_ip"; then
+            listen_interface="$listen_ip"
+            listen_ip="0.0.0.0"
+        elif [[ "$listen_ip" == *:* ]]; then
+            listen_ip="[$listen_ip]"
         fi
-
-        IFS='|' read -r security_level tls_server_name tls_cert_path tls_key_path balance_mode listen_ip through_ip ws_path ws_host <<< "${port_configs[$port_key]}"
-        if [ -z "$listen_ip" ]; then
-            local role="${port_roles[$port_key]:-1}"
-            if [ "$role" = "2" ]; then
-                listen_ip="::"
-            else
-                listen_ip="${NAT_LISTEN_IP:-::}"
-            fi
+        if [ "$RULE_ROLE" = 1 ] && [ -n "$THROUGH_IP" ] && [ "$THROUGH_IP" != "::" ]; then
+            if validate_ip "$THROUGH_IP"; then through_key="through"; else through_key="interface"; fi
         fi
+        transport=$(get_transport_config "$SECURITY_LEVEL" "$TLS_SERVER_NAME" "$TLS_CERT_PATH" "$TLS_KEY_PATH" "$RULE_ROLE" "$WS_PATH" "$WS_HOST") || return 1
 
-        if [ -z "$through_ip" ]; then
-            through_ip="::"
-        fi
-
+        local -a targets
         IFS=',' read -ra targets <<< "${port_groups[$port_key]}"
-        local main_target="${targets[0]}"
-        local main_host="${main_target%:*}"
-        local main_port="${main_target##*:}"
-
-        local extra_remotes=""
-        if [ ${#targets[@]} -gt 1 ]; then
-            for ((i=1; i<${#targets[@]}; i++)); do
-                if [ -n "$extra_remotes" ]; then
-                    extra_remotes="$extra_remotes, "
-                fi
-                extra_remotes="$extra_remotes\"${targets[i]}\""
-            done
-        fi
-
-        local listen_field=""
-        if validate_ip "$listen_ip"; then
-            listen_field="\"listen\": \"${listen_ip}:${port_key}\""
-        else
-            listen_field="\"listen\": \"0.0.0.0:${port_key}\",
-            \"listen_interface\": \"${listen_ip}\""
-        fi
-
-        local endpoint_config="
-        {
-            ${listen_field},
-            \"remote\": \"${main_target}\""
-
-        if [ -n "$extra_remotes" ]; then
-            endpoint_config="$endpoint_config,
-            \"extra_remotes\": [$extra_remotes]"
-        fi
-
-        if [ -n "$extra_remotes" ] && [ -n "$balance_mode" ] && [ "$balance_mode" != "off" ]; then
-            local weight_config=""
-            local rule_weights="${port_weights[$port_key]}"
-
-            if [ -n "$rule_weights" ]; then
-                # 使用存储的权重（已在故障转移过滤中处理）
-                weight_config=$(echo "$rule_weights" | sed 's/,/, /g')
-            else
-                for ((i=0; i<${#targets[@]}; i++)); do
-                    if [ -n "$weight_config" ]; then
-                        weight_config="$weight_config, "
-                    fi
-                    weight_config="${weight_config}1"
-                done
+        local i host weights="${port_weights[$port_key]}" balance=""
+        for i in "${!targets[@]}"; do
+            host="${targets[i]%:*}"
+            if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+                targets[i]="[$host]:${targets[i]##*:}"
             fi
-
-            endpoint_config="$endpoint_config,
-            \"balance\": \"$balance_mode: $weight_config\""
-        fi
-
-        local role="${port_roles[$port_key]:-1}"  # 使用存储的角色，默认为中转服务器
-        if [ "$role" = "1" ] && [ -n "$through_ip" ] && [ "$through_ip" != "::" ]; then
-            if validate_ip "$through_ip"; then
-                endpoint_config="$endpoint_config,
-            \"through\": \"$through_ip\""
-            else
-                endpoint_config="$endpoint_config,
-            \"interface\": \"$through_ip\""
+        done
+        if [ "${#targets[@]}" -gt 1 ] && [ "${BALANCE_MODE:-off}" != off ]; then
+            if [ -z "$weights" ]; then
+                for i in "${!targets[@]}"; do weights="${weights:+$weights,}1"; done
             fi
+            weights=${weights// /}
+            balance="$BALANCE_MODE: ${weights//,/, }"
         fi
 
-        local transport_config=$(get_transport_config "$security_level" "$tls_server_name" "$tls_cert_path" "$tls_key_path" "$role" "$ws_path" "$ws_host")
-        if [ -n "$transport_config" ]; then
-            endpoint_config="$endpoint_config,
-            $transport_config"
-        fi
-
-        # 构建局部 network 块：协议、MPTCP、Proxy 字段累加后一次性 emit
-        # 协议默认 both 不写字段（继承全局双栈）；MPTCP/Proxy 默认 off 不写字段
-        # 三类字段同块，realm 按 take_field 逐字段取值，互不覆盖
-        local rule_file_for_port="${port_rule_files[$port_key]}"
-        local network_fields=""
-
-        if [ -f "$rule_file_for_port" ]; then
-            # 临时保存会被 read_rule_file 覆盖的变量状态
-            local saved_vars=$(declare -p RULE_ID RULE_NAME PROTOCOL MPTCP_MODE PROXY_MODE 2>/dev/null || true)
-
-            if read_rule_file "$rule_file_for_port"; then
-                local rule_protocol="${PROTOCOL:-both}"
-                local mptcp_mode="${MPTCP_MODE:-off}"
-                local proxy_mode="${PROXY_MODE:-off}"
-
-                # 协议字段：仅非 both 写入，both 继承全局
-                case "$rule_protocol" in
-                    "tcp")
-                        network_fields="\"no_tcp\": false, \"use_udp\": false"
-                        ;;
-                    "udp")
-                        network_fields="\"no_tcp\": true, \"use_udp\": true"
-                        ;;
-                esac
-
-                local send_mptcp="false"
-                local accept_mptcp="false"
-                case "$mptcp_mode" in
-                    "send")   send_mptcp="true" ;;
-                    "accept") accept_mptcp="true" ;;
-                    "both")   send_mptcp="true"; accept_mptcp="true" ;;
-                esac
-                if [ "$send_mptcp" = "true" ]; then
-                    [ -n "$network_fields" ] && network_fields="$network_fields, "
-                    network_fields="${network_fields}\"send_mptcp\": $send_mptcp"
-                fi
-                if [ "$accept_mptcp" = "true" ]; then
-                    [ -n "$network_fields" ] && network_fields="$network_fields, "
-                    network_fields="${network_fields}\"accept_mptcp\": $accept_mptcp"
-                fi
-
-                local send_proxy="false"
-                local accept_proxy="false"
-                local send_proxy_version="2"
-                case "$proxy_mode" in
-                    "v1_send")   send_proxy="true"; send_proxy_version="1" ;;
-                    "v1_accept") accept_proxy="true"; send_proxy_version="1" ;;
-                    "v1_both")   send_proxy="true"; accept_proxy="true"; send_proxy_version="1" ;;
-                    "v2_send")   send_proxy="true" ;;
-                    "v2_accept") accept_proxy="true" ;;
-                    "v2_both")   send_proxy="true"; accept_proxy="true" ;;
-                esac
-                if [ "$send_proxy" = "true" ]; then
-                    [ -n "$network_fields" ] && network_fields="$network_fields, "
-                    network_fields="${network_fields}\"send_proxy\": $send_proxy, \"send_proxy_version\": $send_proxy_version"
-                fi
-                if [ "$accept_proxy" = "true" ]; then
-                    [ -n "$network_fields" ] && network_fields="$network_fields, "
-                    network_fields="${network_fields}\"accept_proxy\": $accept_proxy, \"accept_proxy_timeout\": 5"
-                fi
-            fi
-
-            if [ -n "$saved_vars" ]; then
-                eval "$saved_vars" 2>/dev/null || true
-            fi
-        fi
-
-        # 非空才写局部 network 块，否则 endpoint 不带 network，继承全局
-        local network_config=""
-        if [ -n "$network_fields" ]; then
-            network_config=",
-            \"network\": {
-                $network_fields
-            }"
-        fi
-
-        endpoint_config="$endpoint_config$network_config
-        }"
-
-        endpoints="$endpoints$endpoint_config"
-        count=$((count + 1))
+        local endpoint
+        endpoint=$(jq -cn --arg listen "$listen_ip:$port_key" --arg iface "$listen_interface" \
+            --arg through_key "$through_key" --arg through "$THROUGH_IP" --arg balance "$balance" \
+            --arg transport "$transport" --arg role "$RULE_ROLE" --arg protocol "${PROTOCOL:-both}" \
+            --arg mptcp "${MPTCP_MODE:-off}" --arg proxy "${PROXY_MODE:-off}" --args '
+            def network:
+                (if $protocol == "tcp" then {no_tcp:false, use_udp:false}
+                 elif $protocol == "udp" then {no_tcp:true, use_udp:true} else {} end)
+                + (if ($mptcp == "send" or $mptcp == "both") then {send_mptcp:true} else {} end)
+                + (if ($mptcp == "accept" or $mptcp == "both") then {accept_mptcp:true} else {} end)
+                + (if ($proxy | test("^v[12]_(send|both)$"))
+                   then {send_proxy:true, send_proxy_version:($proxy[1:2] | tonumber)} else {} end)
+                + (if ($proxy | test("^v[12]_(accept|both)$"))
+                   then {accept_proxy:true, accept_proxy_timeout:5} else {} end);
+            $ARGS.positional as $targets |
+            {listen:$listen, remote:$targets[0]}
+            + (if $iface != "" then {listen_interface:$iface} else {} end)
+            + (if ($targets|length) > 1 then {extra_remotes:$targets[1:]} else {} end)
+            + (if $balance != "" then {balance:$balance} else {} end)
+            + (if $through_key != "" then {($through_key):$through} else {} end)
+            + (if $transport == "" then {} elif $role == "1" then {remote_transport:$transport}
+               else {listen_transport:$transport} end)
+            + (network | if . == {} then {} else {network:.} end)
+        ' -- "${targets[@]}") || return 1
+        endpoints="${endpoints:+$endpoints,}$endpoint"
     done
 
     echo "$endpoints"
@@ -626,9 +516,8 @@ generate_endpoints_from_rules() {
 generate_realm_config() {
     echo -e "${YELLOW}正在生成 Realm 配置文件...${NC}"
 
-    mkdir -p "$CONFIG_DIR"
-
-    init_rules_dir
+    mkdir -p "$CONFIG_DIR" || return 1
+    init_rules_dir || return 1
 
     local has_rules=false
     local enabled_count=0
@@ -636,7 +525,8 @@ generate_realm_config() {
     if [ -d "$RULES_DIR" ]; then
         for rule_file in "${RULES_DIR}"/rule-*.conf; do
             if [ -f "$rule_file" ]; then
-                if read_rule_file "$rule_file" && [ "$ENABLED" = "true" ]; then
+                read_rule_file "$rule_file" || { echo "无法读取规则 $rule_file" >&2; return 1; }
+                if [ "$ENABLED" = "true" ]; then
                     has_rules=true
                     enabled_count=$((enabled_count + 1))
                 fi
@@ -646,16 +536,18 @@ generate_realm_config() {
 
     if [ "$has_rules" = false ]; then
         echo -e "${BLUE}未找到启用的规则，生成空配置${NC}"
-        generate_complete_config ""
+        generate_complete_config "" || return 1
         echo -e "${GREEN}✓ 空配置文件已生成${NC}"
         return 0
     fi
 
     echo -e "${BLUE}找到 $enabled_count 个启用的规则，生成多规则配置${NC}"
 
-    local endpoints=$(generate_endpoints_from_rules)
+    local endpoints
+    endpoints=$(generate_endpoints_from_rules) || return 1
+    [ -n "$endpoints" ] || { echo "启用的规则未生成任何端点" >&2; return 1; }
 
-    generate_complete_config "$endpoints"
+    generate_complete_config "$endpoints" || return 1
 
     echo -e "${GREEN}✓ 多规则配置文件已生成${NC}"
     echo -e "${BLUE}配置详情: $enabled_count 个启用的转发规则${NC}"
@@ -687,11 +579,11 @@ generate_service_file() {
         if command -v supervise-daemon >/dev/null 2>&1; then
             # supervise-daemon 只监控前台进程，realm 不作后台化，不能再设 command_background
             # 防无限重启：delay×max 必须小于 period，否则熔断永远达不到（3s×5=15s < 60s）
-            cat > /etc/init.d/realm <<'SVCEOF'
+            cat > /etc/init.d/realm <<'SVCEOF' || return 1
 #!/sbin/openrc-run
 name="realm-xwpf"
 description="realm-xwpf forwarding"
-command="/usr/local/bin/realm"
+command="/usr/local/bin/lib/realm"
 command_args="-c /etc/realm/config.json"
 pidfile="/run/${RC_SVCNAME}.pid"
 supervisor="supervise-daemon"
@@ -702,10 +594,10 @@ depend() { need net; }
 SVCEOF
             echo -e "${GREEN}✓ OpenRC 服务文件已生成${NC}"
         else
-            cat > /etc/init.d/realm <<'SVCEOF'
+            cat > /etc/init.d/realm <<'SVCEOF' || return 1
 #!/sbin/openrc-run
 name="realm-xwpf"
-command="/usr/local/bin/realm"
+command="/usr/local/bin/lib/realm"
 command_args="-c /etc/realm/config.json"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
@@ -713,12 +605,12 @@ depend() { need net; }
 SVCEOF
             echo -e "${BLUE}ℹ 当前 OpenRC 版本无 supervise-daemon，服务可正常启停，仅无崩溃自动重启(建议升级 openrc 至 0.21+)${NC}"
         fi
-        chmod +x /etc/init.d/realm
+        chmod +x /etc/init.d/realm || return 1
     else
         echo -e "${YELLOW}正在生成 systemd 服务文件...${NC}"
         # Restart=always 覆盖所有崩溃路径；手动 stop 设 forbid_restart，always 也尊重，不影响菜单停止/重启
         # StartLimitBurst/Interval 为 [Unit] 段熔断：60s 内 5 次启动超限即进 failed 停止，防配置错误无限刷屏
-        cat > "$SYSTEMD_PATH" <<EOF
+        cat > "$SYSTEMD_PATH" <<EOF || return 1
 [Unit]
 Description=realm-xwpf
 After=network.target
@@ -736,7 +628,7 @@ WantedBy=multi-user.target
 EOF
 
         echo -e "${GREEN}✓ systemd 服务文件已生成${NC}"
-        systemctl daemon-reload
+        systemctl daemon-reload || return 1
         echo -e "${GREEN}✓ systemd 服务已重新加载${NC}"
     fi
 }
@@ -745,18 +637,11 @@ EOF
 start_empty_service() {
     echo -e "${YELLOW}正在初始化配置以完成安装...${NC}"
 
-    mkdir -p "$CONFIG_DIR"
-
-    cat > "$CONFIG_PATH" <<EOF
-{
-    "endpoints": []
-}
-EOF
-
-    generate_service_file
-
-    svc_enable
-    svc_start >/dev/null 2>&1
+    mkdir -p "$CONFIG_DIR" || return 1
+    if [ ! -e "$CONFIG_PATH" ] && [ ! -L "$CONFIG_PATH" ]; then
+        (set -C; printf '{\n    "endpoints": []\n}\n' > "$CONFIG_PATH") || return 1
+    fi
+    generate_service_file && svc_enable && svc_start && svc_is_active
 }
 
 smart_install() {
@@ -767,38 +652,42 @@ smart_install() {
     echo -e "${BLUE}检测到系统: ${GREEN}$OS $VER${NC}"
     echo ""
 
-    manage_dependencies "install"
+    manage_dependencies "install" || return 1
 
     if [ "${_SKIP_SCRIPT_UPDATE:-}" != "1" ]; then
         echo -e "${YELLOW}正在检查脚本更新...${NC}"
         local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT \
-            "https://raw.githubusercontent.com/zywe03/realm-xwPF/main/lib/core.sh" 2>/dev/null | \
+            "${REPO_RAW_URL}/lib/core.sh" 2>/dev/null | \
             grep -E '^SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
 
-        if [ -n "$remote_ver" ] && [ "$remote_ver" != "$SCRIPT_VERSION" ]; then
+        if version_is_newer "$remote_ver" "$SCRIPT_VERSION"; then
             echo -e "${YELLOW}发现脚本新版本: ${SCRIPT_VERSION} → ${remote_ver}${NC}"
-            read -p "是否更新脚本？(y/n) [默认: y]: " update_script
-            update_script="${update_script:-y}"
+            local update_script
+            read -r -p "是否更新脚本？[y/N]: " update_script
             if [[ "$update_script" =~ ^[Yy]$ ]]; then
-                if _bootstrap; then
-                    # 重新加载模块使新逻辑立即生效，避免继续走旧内存函数
-                    _load_libs
+                if _bootstrap && _load_libs; then
                     echo -e "${GREEN}✓ 脚本已更新并重新加载${NC}"
+                else
+                    echo -e "${RED}脚本更新失败，请检查网络或重新运行安装命令。${NC}"
+                    return 1
                 fi
             fi
+        elif [ -n "$remote_ver" ]; then
+            echo -e "${GREEN}✓ 当前脚本 $SCRIPT_VERSION 无需更新${NC}"
         else
-            echo -e "${GREEN}✓ 脚本已是最新版本 ($SCRIPT_VERSION)${NC}"
+            echo -e "${YELLOW}无法获取脚本版本，继续使用当前版本 $SCRIPT_VERSION。${NC}"
         fi
         echo ""
     fi
 
-    if install_realm; then
-        echo -e "${GREEN}=== 安装完成！ ===${NC}"
-        echo -e "${YELLOW}输入快捷命令 ${GREEN}pf${YELLOW} 进入脚本交互界面${NC}"
-    else
-        echo -e "${RED}错误: realm安装失败${NC}"
-        echo -e "${YELLOW}输入快捷命令 ${GREEN}pf${YELLOW} 可进入脚本交互界面${NC}"
-    fi
+    local result=0
+    install_realm || result=$?
+    case "$result" in
+        0) echo -e "${GREEN}安装检查完成。${NC}" ;;
+        2) echo -e "${BLUE}已取消安装。${NC}" ;;
+        *) echo -e "${RED}Realm 安装失败，请查看上方提示。${NC}"; return 1 ;;
+    esac
+    echo -e "${YELLOW}输入 ${GREEN}realm${YELLOW} 进入管理菜单。${NC}"
 }
 
 service_stop() {
@@ -815,13 +704,10 @@ service_stop() {
 service_restart() {
     echo -e "${YELLOW}正在重启 Realm 服务...${NC}"
 
-    echo -e "${BLUE}正在规则排序...${NC}"
-    if reorder_rule_ids; then
-        echo -e "${GREEN}✓ 规则排序优化完成${NC}"
+    if ! generate_realm_config; then
+        echo -e "${RED}配置生成失败，已取消重启。请修正规则后重试。${NC}" >&2
+        return 1
     fi
-
-    echo -e "${BLUE}重新生成配置文件...${NC}"
-    generate_realm_config
 
     if svc_restart; then
         echo -e "${GREEN}✓ Realm 服务重启成功${NC}"

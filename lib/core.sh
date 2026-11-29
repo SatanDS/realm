@@ -1,6 +1,6 @@
 #!/bin/bash
 
-SCRIPT_VERSION="v2.3.4"
+SCRIPT_VERSION="v2.3.5"
 REALM_VERSION="v2.9.6"
 
 NAT_LISTEN_PORT=""
@@ -27,6 +27,12 @@ REQUIRED_TOOLS=("curl" "wget" "tar" "grep" "cut" "bc" "jq")
 DISTRO=""        # debian | alpine | centos
 PKG_MGR=""       # apt-get | apk | yum/dnf
 INIT_SYSTEM=""   # systemd | openrc
+
+version_is_newer() {
+    local available="${1#v}" installed="${2#v}"
+    [[ "$available" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$available" != "$installed" ]] &&
+        [ "$(printf '%s\n' "$available" "$installed" | sort -V | tail -1)" = "$available" ]
+}
 
 # 编码成规则文件里可安全 source 的单行赋值右值。不用 %q：非 UTF-8 locale 下它会把中文写成 $'\xxx' 字节转义
 rule_quote() {
@@ -79,7 +85,6 @@ GRAY='\033[0;90m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-REALM_PATH="/usr/local/bin/realm"
 CONFIG_DIR="/etc/realm"
 MANAGER_CONF="${CONFIG_DIR}/manager.conf"
 CONFIG_PATH="${CONFIG_DIR}/config.json"
@@ -97,7 +102,7 @@ SHORT_MAX_TIMEOUT=7
 
 # 保留 config.json 中已有的 proxy 字段，规则未覆盖时继续沿用
 generate_network_config() {
-    local config_file="/etc/realm/config.json"
+    local config_file="$CONFIG_PATH"
     local base_network='{
         "no_tcp": false,
         "use_udp": true
@@ -118,18 +123,28 @@ generate_complete_config() {
     local endpoints="$1"
     local config_path="${2:-$CONFIG_PATH}"
 
-    local network_config=$(generate_network_config)
-    if [ -z "$network_config" ]; then
-        network_config='{"no_tcp": false, "use_udp": true}'
+    local network_config candidate
+    network_config=$(generate_network_config) || return 1
+    candidate=$(mktemp "${config_path}.tmp.XXXXXX") || return 1
+    if [ -f "$config_path" ] && ! cp -p -- "$config_path" "$candidate"; then
+        rm -f -- "$candidate"
+        return 1
     fi
-
-    cat > "$config_path" <<EOF
+    if jq -e . > "$candidate" <<EOF
 {
     "network": $network_config,
     "endpoints": [$endpoints
     ]
 }
 EOF
+    then
+        if mv -fT -- "$candidate" "$config_path"; then
+            return 0
+        fi
+    fi
+    rm -f -- "$candidate"
+    echo "配置校验或写入失败，已保留原配置 $config_path" >&2
+    return 1
 }
 
 check_root() {
@@ -179,6 +194,7 @@ detect_system() {
 }
 
 _pkg_install() {
+    local tool failed=0
     case "$PKG_MGR" in
         apt-get)
             apt-get update -qq >/dev/null 2>&1
@@ -193,8 +209,10 @@ _pkg_install() {
             echo -e "${GREEN}✓${NC} $tool 安装成功"
         else
             echo -e "${RED}✗${NC} $tool 安装失败"
+            failed=1
         fi
     done
+    return "$failed"
 }
 
 manage_dependencies() {
@@ -213,18 +231,19 @@ manage_dependencies() {
         if [ "$mode" = "check" ]; then
             echo -e "${RED}错误: 缺少必备工具: ${missing_tools[*]}${NC}"
             echo -e "${YELLOW}请先选择菜单选项1进行安装，或手动运行安装命令:${NC}"
-            echo -e "${BLUE}curl -fsSL https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install${NC}"
-            exit 1
+            echo -e "${BLUE}curl -fsSL ${REPO_RAW_URL}/xwPF.sh | sudo bash -s install${NC}"
+            return 1
         elif [ "$mode" = "install" ]; then
             echo -e "${YELLOW}需要安装以下工具: ${missing_tools[*]}${NC}"
             echo -e "${BLUE}使用 $PKG_MGR 安装依赖,下载中...${NC}"
-            _pkg_install "${missing_tools[@]}"
+            _pkg_install "${missing_tools[@]}" || return 1
         fi
     elif [ "$mode" = "install" ]; then
         echo -e "${GREEN}所有必备工具已安装完成${NC}"
     fi
 
     [ "$mode" = "install" ] && echo ""
+    return 0
 }
 
 check_dependencies() {
@@ -270,8 +289,9 @@ check_port_usage() {
     echo -e "${BLUE}占用进程信息:${NC}"
     echo "$output" | sed 's/^/  /'
 
-    read -p "是否继续配置？(y/n): " ans
-    [[ "$ans" =~ ^[Yy]$ ]] || { echo "配置已取消"; exit 1; }
+    local ans
+    read -r -p "是否继续配置？[y/N]: " ans || return 2
+    [[ "$ans" =~ ^[Yy]$ ]] || { echo "配置已取消"; return 2; }
     return 0
 }
 
@@ -283,7 +303,7 @@ check_connectivity() {
     [ -z "$target" ] || [ -z "$port" ] && return 1
 
     # bash /dev/tcp（全平台通用）
-    timeout "$timeout" bash -c "echo >/dev/tcp/$target/$port" 2>/dev/null
+    timeout "$timeout" bash -c 'echo > "/dev/tcp/$1/$2"' _ "$target" "$port" 2>/dev/null
 }
 
 validate_port() {
@@ -356,73 +376,27 @@ validate_single_address() {
 
 # 根据角色和安全级别生成对应的传输配置，确保客户端和服务端配置匹配 1=中转服务器(客户端), 2=出口服务器(服务端)
 get_transport_config() {
-    local security_level="$1"
-    local tls_server_name="$2"
-    local cert_path="$3"
-    local key_path="$4"
-    local role="$5"
-    local ws_path="$6"
-    local ws_host="$7"
-
-    case "$security_level" in
-        "standard")
-            echo ""
-            ;;
-        "ws")
-            local ws_path_param="${ws_path:-/ws}"
-            local ws_host_param="${ws_host:-$DEFAULT_SNI_DOMAIN}"
-            if [ "$role" = "1" ]; then
-                echo '"remote_transport": "ws;host='$ws_host_param';path='$ws_path_param'"'
-            elif [ "$role" = "2" ]; then
-                echo '"listen_transport": "ws;host='$ws_host_param';path='$ws_path_param'"'
-            fi
-            ;;
-        "tls_self")
-            local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
-            if [ "$role" = "1" ]; then
-                echo '"remote_transport": "tls;sni='$sni_name';insecure"'
-            elif [ "$role" = "2" ]; then
-                echo '"listen_transport": "tls;servername='$sni_name'"'
-            fi
-            ;;
-        "tls_ca")
-            if [ "$role" = "1" ]; then
-                local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
-                echo '"remote_transport": "tls;sni='$sni_name'"'
-            elif [ "$role" = "2" ]; then
-                if [ -n "$cert_path" ] && [ -n "$key_path" ]; then
-                    echo '"listen_transport": "tls;cert='$cert_path';key='$key_path'"'
-                else
-                    echo ""
-                fi
-            fi
-            ;;
-        "ws_tls_self")
-            local ws_host_param="${ws_host:-$DEFAULT_SNI_DOMAIN}"
-            local ws_path_param="${ws_path:-/ws}"
-            local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
-            if [ "$role" = "1" ]; then
-                echo '"remote_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;sni='$sni_name';insecure"'
-            elif [ "$role" = "2" ]; then
-                echo '"listen_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;servername='$sni_name'"'
-            fi
-            ;;
-        "ws_tls_ca")
-            local ws_host_param="${ws_host:-$DEFAULT_SNI_DOMAIN}"
-            local ws_path_param="${ws_path:-/ws}"
-            if [ "$role" = "1" ]; then
-                local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
-                echo '"remote_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;sni='$sni_name'"'
-            elif [ "$role" = "2" ]; then
-                if [ -n "$cert_path" ] && [ -n "$key_path" ]; then
-                    echo '"listen_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;cert='$cert_path';key='$key_path'"'
-                else
-                    echo ""
-                fi
-            fi
-            ;;
-        *)
-            echo ""
-            ;;
+    local security="$1" sni="${2:-$DEFAULT_SNI_DOMAIN}" cert="$3" key="$4" role="$5"
+    local path="${6:-/ws}" host="${7:-$DEFAULT_SNI_DOMAIN}" transport=""
+    case "$security" in
+        ws|ws_tls_self|ws_tls_ca) transport="ws;host=$host;path=$path" ;;
     esac
+    case "$security" in
+        tls_self|ws_tls_self)
+            if [ "$role" = 1 ]; then
+                transport="${transport:+$transport;}tls;sni=$sni;insecure"
+            else
+                transport="${transport:+$transport;}tls;servername=$sni"
+            fi ;;
+        tls_ca|ws_tls_ca)
+            if [ "$role" = 1 ]; then
+                transport="${transport:+$transport;}tls;sni=$sni"
+            elif [ -n "$cert" ] && [ -n "$key" ]; then
+                transport="${transport:+$transport;}tls;cert=$cert;key=$key"
+            else
+                echo "TLS 规则缺少证书或密钥路径" >&2
+                return 1
+            fi ;;
+    esac
+    printf '%s' "$transport"
 }

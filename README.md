@@ -82,15 +82,21 @@ DTAG
 ### 一键安装
 
 ```bash
-wget -qO- https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
+wget -qO- https://raw.githubusercontent.com/SatanDS/realm/main/xwPF.sh | sudo bash -s install
 ```
 
 ### 网络受限使用加速源,一键安装
 
 ```bash
-wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
+wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/SatanDS/realm/main/xwPF.sh | sudo bash -s install
 ```
 若加速源失效，可多次重试或更换其他具有内置加速功能的代理源
+
+### 从本地仓库安装
+
+在 Linux 上进入项目目录，运行 `sudo bash ./xwPF.sh install`。
+
+安装后，以 root 身份运行 `realm` 即可打开管理菜单。运行 `realm --version` 可查看转发程序版本，`realm -c 配置文件路径` 可用指定配置启动转发。
 
 ## 无法联网的离线安装
 
@@ -101,8 +107,8 @@ wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm
 
 **1. 在有网络的设备上下载以下文件**
 
-- **主脚本**：[xwPF.sh](https://github.com/zywe03/realm-xwPF/raw/main/xwPF.sh)
-- **模块文件**（全部需要）：https://github.com/zywe03/realm-xwPF/tree/main/lib
+- **主脚本**：[xwPF.sh](https://github.com/SatanDS/realm/raw/main/xwPF.sh)
+- **模块文件**（全部需要）：https://github.com/SatanDS/realm/tree/main/lib
 
 - **Realm 程序**（根据系统架构选择）：
 
@@ -128,17 +134,15 @@ wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm
 └── realm-xxx.tar.gz
 ```
 
-**3. 执行离线安装**
+**3. 以 root 身份执行离线安装**
 
 ```bash
 chmod +x /usr/local/bin/xwPF.sh
-ln -sf /usr/local/bin/xwPF.sh /usr/local/bin/pf
-bash /usr/local/bin/xwPF.sh
+bash /usr/local/bin/xwPF.sh setup-shortcut
+realm
 ```
 
-选择 **1. 安装配置** 后：
-1. 提示 **是否更新脚本？(y/N):** → 直接回车跳过（离线无法更新）
-2. 提示 **离线安装realm输入完整路径(回车默认自动下载):** → 输入 Realm 压缩包的完整路径即可
+选择 **1. 安装或更新**。如果提示更新脚本，按回车跳过。在安装包路径提示处输入本地 Realm 压缩包的路径，或输入 `q` 取消。
 
 </details>
 
@@ -321,15 +325,15 @@ IP地址：MPTCP协议需要知道可以使用哪些IP地址建立子流
 ```
 系统文件
 ├── /usr/local/bin/
-│   ├── realm                    # Realm 主程序
+│   ├── realm                    # 管理菜单入口，也可传入 Realm 原生参数
 │   ├── xwPF.sh                  # 管理脚本入口
-│   ├── lib/                     # 模块目录
-│   │   ├── core.sh              # 核心工具（系统检测/依赖/网络/验证）
-│   │   ├── rules.sh             # 规则管理（规则CRUD/负载均衡/权重）
-│   │   ├── server.sh            # 服务器配置（中转/出口交互/MPTCP管理）
-│   │   ├── realm.sh             # Realm 安装/配置生成/服务管理
-│   │   └── ui.sh                # 交互菜单/状态显示/卸载
-│   └── pf                       # 快捷启动命令
+│   └── lib/
+│       ├── realm                # Realm 转发程序
+│       ├── core.sh              # 核心工具（系统检测/依赖/网络/验证）
+│       ├── rules.sh             # 规则管理（规则CRUD/负载均衡/权重）
+│       ├── server.sh            # 服务器配置（中转/出口交互/MPTCP管理）
+│       ├── realm.sh             # Realm 安装/配置生成/服务管理
+│       └── ui.sh                # 交互菜单/状态显示/卸载
 │
 ├── /etc/realm/                  # Realm 配置目录
 │   ├── manager.conf             # 状态管理文件

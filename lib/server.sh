@@ -1131,7 +1131,7 @@ configure_nat_server() {
 
 echo -e "${BLUE}多端口使用,逗号分隔(回车随机端口)${NC}"
 while true; do
-    read -p "请输入本地监听端口 (客户端连接的端口，nat机需使用分配的端口): " NAT_LISTEN_PORT
+    read -r -p "请输入本地监听端口 (客户端连接的端口，nat机需使用分配的端口): " NAT_LISTEN_PORT || return 1
 
     if [[ -z "$NAT_LISTEN_PORT" ]]; then
         NAT_LISTEN_PORT=$((RANDOM % 64512 + 1024))
@@ -1145,25 +1145,21 @@ while true; do
     fi
 done
 
-    local is_multi_port=false
     local port_status=0
 
     if [[ "$NAT_LISTEN_PORT" == *","* ]]; then
-        is_multi_port=true
         echo -e "${BLUE}检测到多端口配置，跳过端口占用检测${NC}"
-        port_status=0  # 多端口不检测占用
     else
-        check_port_usage "$NAT_LISTEN_PORT" "中转服务器监听"
-        port_status=$?
+        check_port_usage "$NAT_LISTEN_PORT" "中转服务器监听" || port_status=$?
+        [ "$port_status" -le 1 ] || return 1
     fi
 
     if [ $port_status -eq 1 ]; then
-        echo -e "${BLUE}检测到端口已被realm占用，读取现有配置，直接进入出口服务器配置${NC}"
-        echo ""
-
+        port_status=0
         for rule_file in "${RULES_DIR}"/rule-*.conf; do
             if [ -f "$rule_file" ]; then
                 if read_rule_file "$rule_file" && [ "$LISTEN_PORT" = "$NAT_LISTEN_PORT" ] && [ "$RULE_ROLE" = "1" ]; then
+                    port_status=1
                     NAT_LISTEN_IP="${LISTEN_IP}"
                     NAT_THROUGH_IP="${THROUGH_IP:-::}"
                     SECURITY_LEVEL="${SECURITY_LEVEL}"
@@ -1178,12 +1174,13 @@ done
             fi
         done
 
-    else
+    fi
+    if [ "$port_status" -eq 0 ]; then
         RULE_NOTE=""
         echo ""
 
         while true; do
-            read -p "自定义(指定)入口监听IP/网卡接口(客户端连接IP/网卡,回车默认全部监听 ::): " listen_ip_input
+            read -r -p "自定义(指定)入口监听IP/网卡接口(客户端连接IP/网卡,回车默认全部监听 ::): " listen_ip_input || return 1
 
             if [ -z "$listen_ip_input" ]; then
                 NAT_LISTEN_IP="::"
@@ -1208,7 +1205,7 @@ done
         echo ""
 
         while true; do
-            read -p "自定义(指定)出口IP/网卡接口(适用于多IP/网卡出口情况,回车默认全部监听 ::): " through_ip_input
+            read -r -p "自定义(指定)出口IP/网卡接口(适用于多IP/网卡出口情况,回车默认全部监听 ::): " through_ip_input || return 1
 
             if [ -z "$through_ip_input" ]; then
                 NAT_THROUGH_IP="::"
@@ -1237,7 +1234,7 @@ done
     echo ""
 
     while true; do
-        read -p "出口服务器的IP地址或域名: " REMOTE_IP
+        read -r -p "出口服务器的IP地址或域名: " REMOTE_IP || return 1
         if [ -n "$REMOTE_IP" ]; then
             if validate_ip "$REMOTE_IP" || [[ "$REMOTE_IP" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
                 break
@@ -1250,7 +1247,7 @@ done
     done
 
     while true; do
-        read -p "出口服务器的监听端口(多端口使用,逗号分隔): " REMOTE_PORT
+        read -r -p "出口服务器的监听端口(多端口使用,逗号分隔): " REMOTE_PORT || return 1
         if validate_ports "$REMOTE_PORT"; then
             break
         else
@@ -1268,7 +1265,7 @@ done
         echo -e "${GREEN}[3]${NC} 仅 UDP"
         echo ""
         while true; do
-            read -p "请输入选择(回车默认1) [1-3]: " proto_choice
+            read -r -p "请输入选择(回车默认1) [1-3]: " proto_choice || return 1
             [ -z "$proto_choice" ] && proto_choice="1"
             case "$proto_choice" in
                 1) PROTOCOL="both" ; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; break ;;
@@ -1301,10 +1298,10 @@ done
             echo -e "${YELLOW}确认域名和端口正确后，直接继续配置无需担心${NC}"
         fi
 
-        read -p "是否继续配置？(y/n): " continue_config
+        read -r -p "是否继续配置？(y/n): " continue_config || return 1
         if [[ ! "$continue_config" =~ ^[Yy]$ ]]; then
             echo "配置已取消"
-            exit 1
+            return 1
         fi
     fi
 
@@ -1330,7 +1327,7 @@ done
     echo ""
 
     while true; do
-        read -p "请输入选择(回车默认1) [1-6]: " transport_choice
+        read -r -p "请输入选择(回车默认1) [1-6]: " transport_choice || return 1
         if [ -z "$transport_choice" ]; then
             transport_choice="1"
         fi
@@ -1345,14 +1342,14 @@ done
                 echo -e "${GREEN}已选择: WebSocket${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST || return 1
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH || return 1
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1364,7 +1361,7 @@ done
                 echo -e "${GREEN}已选择: TLS自签证书${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME || return 1
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1376,7 +1373,7 @@ done
                 echo -e "${GREEN}已选择: TLS CA证书${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME || return 1
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1389,20 +1386,20 @@ done
                 echo -e "${GREEN}已选择: TLS+WebSocket自签证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST || return 1
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME || return 1
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}TLS服务器名称设置为: $TLS_SERVER_NAME${NC}"
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH || return 1
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1414,20 +1411,20 @@ done
                 echo -e "${GREEN}已选择: TLS+WebSocket CA证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST || return 1
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME || return 1
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}TLS服务器名称设置为: $TLS_SERVER_NAME${NC}"
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH || return 1
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1446,7 +1443,7 @@ done
     echo -e "${BLUE}=== 规则备注配置 ===${NC}"
 
     if [ -n "$RULE_NOTE" ]; then
-        read -r -p "请输入新的备注(回车使用现有备注$RULE_NOTE): " new_note
+        read -r -p "请输入新的备注(回车使用现有备注$RULE_NOTE): " new_note || return 1
         new_note=$(echo "$new_note" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
         if [ -n "$new_note" ]; then
             RULE_NOTE="$new_note"
@@ -1455,7 +1452,7 @@ done
             echo -e "${GREEN}使用现有备注: $RULE_NOTE${NC}"
         fi
     else
-        read -r -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE
+        read -r -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE || return 1
         RULE_NOTE=$(echo "$RULE_NOTE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
         if [ -n "$RULE_NOTE" ]; then
             echo -e "${GREEN}备注设置为: $RULE_NOTE${NC}"
@@ -1489,7 +1486,7 @@ configure_exit_server() {
 
     echo -e "${BLUE}多端口使用,逗号分隔${NC}"
     while true; do
-        read -p "请输入监听端口 (等待中转服务器连接的端口，NAT VPS需使用商家分配的端口): " EXIT_LISTEN_PORT
+        read -r -p "请输入监听端口 (等待中转服务器连接的端口，NAT VPS需使用商家分配的端口): " EXIT_LISTEN_PORT || return 1
         if validate_ports "$EXIT_LISTEN_PORT"; then
             echo -e "${GREEN}监听端口设置为: $EXIT_LISTEN_PORT${NC}"
             break
@@ -1498,14 +1495,12 @@ configure_exit_server() {
         fi
     done
 
-    local is_multi_port=false
-
     if [[ "$EXIT_LISTEN_PORT" == *","* ]]; then
-        is_multi_port=true
         echo -e "${BLUE}检测到多端口配置，跳过端口占用检测${NC}"
     else
-
-        check_port_usage "$EXIT_LISTEN_PORT" "出口服务器监听"
+        local port_status=0
+        check_port_usage "$EXIT_LISTEN_PORT" "出口服务器监听" || port_status=$?
+        [ "$port_status" -le 1 ] || return 1
     fi
 
     echo ""
@@ -1517,7 +1512,7 @@ configure_exit_server() {
     echo ""
 
     while true; do
-        read -p "转发目标IP地址(默认:127.0.0.1): " input_target
+        read -r -p "转发目标IP地址(默认:127.0.0.1): " input_target || return 1
         if [ -z "$input_target" ]; then
             input_target="127.0.0.1"
         fi
@@ -1535,7 +1530,7 @@ configure_exit_server() {
 
     local forward_port
     while true; do
-        read -p "转发目标业务端口(多端口使用,逗号分隔): " forward_port
+        read -r -p "转发目标业务端口(多端口使用,逗号分隔): " forward_port || return 1
         if validate_ports "$forward_port"; then
             echo -e "${GREEN}转发端口设置为: $forward_port${NC}"
             break
@@ -1588,12 +1583,12 @@ configure_exit_server() {
             echo -e "${YELLOW}DDNS域名无法进行连通性测试${NC}"
         fi
 
-        read -p "是否继续配置？(y/n): " continue_config
+        read -r -p "是否继续配置？(y/n): " continue_config || return 1
         if [[ ! "$continue_config" =~ ^[Yy]$ ]]; then
             echo "配置已取消"
-            exit 1
+            return 1
         fi
-    else
+    elif [[ "$forward_port" != *","* ]]; then
         echo -e "${GREEN}✓ 所有转发目标连接测试成功！${NC}"
     fi
 
@@ -1605,7 +1600,7 @@ configure_exit_server() {
     echo -e "${GREEN}[3]${NC} 仅 UDP"
     echo ""
     while true; do
-        read -p "请输入选择(回车默认1) [1-3]: " proto_choice
+        read -r -p "请输入选择(回车默认1) [1-3]: " proto_choice || return 1
         [ -z "$proto_choice" ] && proto_choice="1"
         case "$proto_choice" in
             1) PROTOCOL="both" ; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; break ;;
@@ -1632,7 +1627,7 @@ configure_exit_server() {
     echo ""
 
     while true; do
-        read -p "请输入选择(回车默认1) [1-6]: " transport_choice
+        read -r -p "请输入选择(回车默认1) [1-6]: " transport_choice || return 1
         if [ -z "$transport_choice" ]; then
             transport_choice="1"
         fi
@@ -1647,14 +1642,14 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: WebSocket${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST || return 1
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH || return 1
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1666,7 +1661,7 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: TLS自签证书${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME || return 1
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1679,7 +1674,7 @@ configure_exit_server() {
 
                 echo ""
                 while true; do
-                    read -p "请输入证书文件路径: " TLS_CERT_PATH
+                    read -r -p "请输入证书文件路径: " TLS_CERT_PATH || return 1
                     if [ -f "$TLS_CERT_PATH" ]; then
                         break
                     else
@@ -1688,7 +1683,7 @@ configure_exit_server() {
                 done
 
                 while true; do
-                    read -p "请输入私钥文件路径: " TLS_KEY_PATH
+                    read -r -p "请输入私钥文件路径: " TLS_KEY_PATH || return 1
                     if [ -f "$TLS_KEY_PATH" ]; then
                         break
                     else
@@ -1704,20 +1699,20 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: TLS+WebSocket自签证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST || return 1
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME || return 1
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}TLS服务器名称设置为: $TLS_SERVER_NAME${NC}"
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH || return 1
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1729,7 +1724,7 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: TLS+WebSocket CA证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST || return 1
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1737,7 +1732,7 @@ configure_exit_server() {
 
                 echo ""
                 while true; do
-                    read -p "请输入证书文件路径: " TLS_CERT_PATH
+                    read -r -p "请输入证书文件路径: " TLS_CERT_PATH || return 1
                     if [ -f "$TLS_CERT_PATH" ]; then
                         break
                     else
@@ -1746,7 +1741,7 @@ configure_exit_server() {
                 done
 
                 while true; do
-                    read -p "请输入私钥文件路径: " TLS_KEY_PATH
+                    read -r -p "请输入私钥文件路径: " TLS_KEY_PATH || return 1
                     if [ -f "$TLS_KEY_PATH" ]; then
                         break
                     else
@@ -1754,7 +1749,7 @@ configure_exit_server() {
                     fi
                 done
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH || return 1
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1772,7 +1767,7 @@ configure_exit_server() {
     echo ""
     echo -e "${BLUE}=== 规则备注配置 ===${NC}"
 
-    read -r -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE
+    read -r -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE || return 1
     RULE_NOTE=$(echo "$RULE_NOTE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
     if [ -n "$RULE_NOTE" ]; then
         echo -e "${GREEN}备注设置为: $RULE_NOTE${NC}"
@@ -1781,4 +1776,110 @@ configure_exit_server() {
     fi
 
     echo ""
+}
+
+# ip mptcp endpoint show 的字段顺序因 iproute2 版本而异。
+package_mptcp_endpoint() {
+    local addr=$1 id= dev= port= flag
+    local -a flags=() args=()
+    shift
+    validate_ip "$addr" || return 1
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            id) [[ -z "$id" && ${2:-} =~ ^[1-9][0-9]{0,2}$ ]] && (( 2 <= $# && $2 <= 255 )) || return 1
+                id=$2; shift 2 ;;
+            dev) [[ -z "$dev" && ${2:-} =~ ^[[:alnum:]_.:@-]{1,15}$ ]] || return 1
+                dev=$2; shift 2 ;;
+            port) [[ -z "$port" && ${2:-} =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 <= 65535 )) || return 1
+                port=$2; shift 2 ;;
+            signal|subflow|backup|fullmesh) flags+=("$1"); shift ;;
+            *) return 1 ;;
+        esac
+    done
+    [ -n "$id" ] || return 1
+    args=("$addr" id "$id")
+    [ -z "$dev" ] || args+=(dev "$dev")
+    [ -z "$port" ] || args+=(port "$port")
+    for flag in signal subflow backup fullmesh; do
+        [[ " ${flags[*]} " != *" $flag "* ]] || args+=("$flag")
+    done
+    echo "${args[*]}"
+}
+
+prepare_package_mptcp() {
+    local package=$1 state="$2/mptcp" conf=/etc/sysctl.d/90-enable-MPTCP.conf
+    local key value line endpoint addr id existing
+    local -a fields
+    mkdir -- "$state" || return 1
+    if [ -f "$package/90-enable-MPTCP.conf" ]; then
+        # 只接受本项目配置的参数，校验完成后才交给 sysctl。
+        awk '
+            /^[[:space:]]*([#;]|$)/ { next }
+            { sub(/[[:space:]]*[#;].*$/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); gsub(/[ \t]*=[ \t]*/, "=") }
+            /^(net\.mptcp\.(enabled|pm_type)=[01]|net\.ipv4\.conf\.(all|default)\.rp_filter=[012])$/ { print; next }
+            { print "不支持的 MPTCP 配置: " $0 > "/dev/stderr"; exit 1 }
+        ' "$package/90-enable-MPTCP.conf" > "$state/settings" || return 1
+        if [ -e "$conf" ]; then
+            cp -p -- "$conf" "$state/original.conf" || return 1
+        fi
+        : > "$state/original-values" || return 1
+        while IFS='=' read -r key value; do
+            value=$(sysctl -n "$key") || return 1
+            printf '%s=%s\n' "$key" "$value" >> "$state/original-values" || return 1
+        done < "$state/settings"
+    fi
+    [ -s "$package/mptcp_endpoints.conf" ] || return 0
+    ip mptcp endpoint show > "$state/existing" || return 1
+    : > "$state/add" || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        read -ra fields <<< "$line"
+        [ "${#fields[@]}" -gt 0 ] || continue
+        endpoint=$(package_mptcp_endpoint "${fields[@]}") || { echo "无效的 MPTCP 端点: $line" >&2; return 1; }
+        read -r addr _ id _ <<< "$endpoint"
+        existing=$(awk -v a="$addr" -v id="$id" '$1 == a { print; next } { for(i=2;i<NF;i++) if($i=="id" && $(i+1)==id) { print; break } }' "$state/existing")
+        if [ -n "$existing" ]; then
+            read -ra fields <<< "$existing"
+            if [ "$(package_mptcp_endpoint "${fields[@]}")" = "$endpoint" ] && [[ "$existing" != *$'\n'* ]]; then
+                continue
+            fi
+            echo "MPTCP 端点 $addr（ID $id）与已有配置冲突。" >&2
+            return 1
+        fi
+        printf '%s\n' "$endpoint" >> "$state/add" && printf '%s\n' "$endpoint" >> "$state/existing" || return 1
+    done < "$package/mptcp_endpoints.conf"
+}
+
+apply_package_mptcp() {
+    local state="$2/mptcp" conf=/etc/sysctl.d/90-enable-MPTCP.conf
+    local -a fields
+    if [ -f "$state/settings" ]; then
+        touch "$state/settings-started" || return 1
+        cp -- "$1/90-enable-MPTCP.conf" "$conf" && sysctl -p "$state/settings" >/dev/null || return 1
+    fi
+    [ -s "$state/add" ] || return 0
+    while read -ra fields; do
+        ip mptcp endpoint add "${fields[@]}" || return 1
+        if ! echo "${fields[2]}" >> "$state/added"; then
+            ip mptcp endpoint delete id "${fields[2]}"
+            return 1
+        fi
+    done < "$state/add"
+}
+
+restore_package_mptcp() {
+    local state="$2/mptcp" conf=/etc/sysctl.d/90-enable-MPTCP.conf id failed=0
+    if [ -f "$state/added" ]; then
+        while read -r id; do
+            ip mptcp endpoint delete id "$id" || failed=1
+        done < "$state/added"
+    fi
+    if [ -f "$state/settings-started" ]; then
+        if [ -e "$state/original.conf" ]; then
+            cp -p -- "$state/original.conf" "$conf" || failed=1
+        else
+            rm -f -- "$conf" || failed=1
+        fi
+        sysctl -p "$state/original-values" >/dev/null || failed=1
+    fi
+    return "$failed"
 }
