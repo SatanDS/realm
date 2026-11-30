@@ -433,7 +433,7 @@ download_failover_script() {
 }
 
 download_speedtest_script() {
-    local script_url="https://raw.githubusercontent.com/zywe03/realm-xwPF/main/speedtest.sh"
+    local script_url="${REPO_RAW_URL}/speedtest.sh"
     local target_path="/etc/realm/speedtest.sh"
 
     _update_sub_script "$script_url" "$target_path" "测速脚本"

@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="1.4.6"
+readonly SCRIPT_VERSION="1.4.7"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly CONFIG_DIR="/etc/port-traffic-dog"
@@ -20,7 +20,9 @@ readonly GREEN='\033[0;32m'
 readonly NC='\033[0m'
 readonly SHORT_CONNECT_TIMEOUT=5
 readonly SHORT_MAX_TIMEOUT=7
-readonly SCRIPT_URL="https://raw.githubusercontent.com/SatanDS/realm/main/port-traffic-dog.sh"
+readonly PROJECT_URL="https://github.com/SatanDS/realm"
+readonly RAW_URL="https://raw.githubusercontent.com/SatanDS/realm/main"
+readonly SCRIPT_URL="$RAW_URL/port-traffic-dog.sh"
 readonly SHORTCUT_COMMAND="dog"
 
 detect_system() {
@@ -79,7 +81,7 @@ install_missing_tools() {
 check_dependencies() {
     local silent_mode=${1:-false}
     local missing_tools=()
-    local required_tools=("nft" "tc" "ss" "jq" "awk" "bc" "unzip" "cron")
+    local required_tools=("nft" "tc" "ss" "jq" "awk" "bc" "cron")
 
     for tool in "${required_tools[@]}"; do
         if ! command -v "$tool" >/dev/null 2>&1; then
@@ -147,7 +149,7 @@ check_root() {
 init_config() {
     mkdir -p "$CONFIG_DIR" "$(dirname "$LOG_FILE")"
 
-    download_notification_modules >/dev/null 2>&1 || true
+    download_notification_modules >/dev/null || echo "通知模块更新失败，保留已有模块；下次打开时重试。" >&2
 
     if [ ! -f "$CONFIG_FILE" ]; then
         cat > "$CONFIG_FILE" << 'EOF'
@@ -1478,7 +1480,7 @@ show_main_menu() {
     collect_vps_traffic
 
     echo -e "${BLUE}=== 端口流量狗 v$SCRIPT_VERSION ===${NC}"
-    echo -e "${GREEN}了解更多:${NC}https://zywe.de | ${GREEN}项目开源:${NC}https://github.com/zywe03/realm-xwPF"
+    echo -e "${GREEN}了解更多:${NC}https://zywe.de | ${GREEN}项目开源:${NC}$PROJECT_URL"
     echo -e "${GREEN}一只轻巧的‘守护犬’，时刻守护你的端口流量 | 快捷命令: dog${NC}"
     echo
 
@@ -3590,23 +3592,25 @@ download_with_sources() {
     return 1
 }
 
-download_notification_modules() {
+download_notification_modules() (
     local notifications_dir="$CONFIG_DIR/notifications"
-    local temp_dir=$(mktemp -d)
-    local repo_url="https://github.com/zywe03/realm-xwPF/archive/refs/heads/main.zip"
-
-    if download_with_sources "$repo_url" "$temp_dir/repo.zip" &&
-       (cd "$temp_dir" && unzip -q repo.zip) &&
-       rm -rf "$notifications_dir" &&
-       cp -r "$temp_dir/realm-xwPF-main/notifications" "$notifications_dir" &&
-       chmod +x "$notifications_dir"/*.sh; then
-        rm -rf "$temp_dir"
+    local marker="$notifications_dir/.script-version" temp_dir module
+    if [ "${1:-}" != refresh ] && [ -s "$notifications_dir/telegram.sh" ] && [ -s "$notifications_dir/webhook.sh" ] &&
+       [ -f "$marker" ] && [ "$(<"$marker")" = "$SCRIPT_VERSION" ]; then
         return 0
-    else
-        rm -rf "$temp_dir"
-        return 1
     fi
-}
+    mkdir -p -- "$notifications_dir" || return 1
+    temp_dir=$(mktemp -d "$notifications_dir/.update.XXXXXX") || return 1
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    for module in telegram webhook; do
+        download_with_sources "$RAW_URL/notifications/$module.sh" "$temp_dir/$module.sh" &&
+            bash -n "$temp_dir/$module.sh" && grep -Fqx "${module}_is_enabled() {" "$temp_dir/$module.sh" || return 1
+    done
+    for module in telegram webhook; do
+        chmod 755 "$temp_dir/$module.sh" && mv -fT -- "$temp_dir/$module.sh" "$notifications_dir/$module.sh" || return 1
+    done
+    printf '%s\n' "$SCRIPT_VERSION" > "$temp_dir/version" && mv -fT -- "$temp_dir/version" "$marker"
+)
 
 install_update_script() {
     echo -e "${BLUE}安装依赖(更新)脚本${NC}"
@@ -3616,11 +3620,11 @@ install_update_script() {
     check_dependencies true
 
     echo -e "${YELLOW}正在检查脚本更新...${NC}"
-    local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT \
+    local remote_ver=$(curl -fsSL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT \
         "$SCRIPT_URL" 2>/dev/null | \
         grep -E '^readonly SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
 
-    if [ -z "$remote_ver" ]; then
+    if ! [[ "$remote_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo -e "${RED}无法获取远端版本，请检查网络连接${NC}"
         echo "────────────────────────────────────────────────────────"
         read -p "按回车键返回..."
@@ -3628,8 +3632,16 @@ install_update_script() {
         return
     fi
 
-    if [ "$remote_ver" = "$SCRIPT_VERSION" ]; then
-        echo -e "${GREEN}✓ 脚本已是最新版本 ($SCRIPT_VERSION)${NC}"
+    if [ "$remote_ver" = "$SCRIPT_VERSION" ] ||
+       [ "$(printf '%s\n' "$remote_ver" "$SCRIPT_VERSION" | sort -V | tail -1)" != "$remote_ver" ]; then
+        echo -e "${GREEN}✓ 当前脚本无需更新 ($SCRIPT_VERSION)${NC}"
+        if [ "$remote_ver" = "$SCRIPT_VERSION" ]; then
+            if download_notification_modules refresh; then
+                echo -e "${GREEN}通知模块已同步。${NC}"
+            else
+                echo -e "${YELLOW}通知模块更新失败，将在下次检查时重试。${NC}"
+            fi
+        fi
         echo "────────────────────────────────────────────────────────"
         read -p "按回车键返回..."
         show_main_menu
@@ -3647,7 +3659,8 @@ install_update_script() {
         return
     fi
 
-    local temp_file=$(mktemp)
+    local temp_file
+    temp_file=$(mktemp "${SCRIPT_PATH}.update.XXXXXX") || return 1
     if ! download_with_sources "$SCRIPT_URL" "$temp_file"; then
         echo -e "${RED} 下载失败，请检查网络连接${NC}"
         rm -f "$temp_file"
@@ -3657,7 +3670,7 @@ install_update_script() {
         return
     fi
 
-    if [ ! -s "$temp_file" ] || ! grep -q "端口流量狗" "$temp_file" 2>/dev/null; then
+    if ! bash -n "$temp_file" || ! grep -Fxq "readonly SCRIPT_VERSION=\"$remote_ver\"" "$temp_file"; then
         echo -e "${RED} 下载文件验证失败${NC}"
         rm -f "$temp_file"
         echo "────────────────────────────────────────────────────────"
@@ -3666,15 +3679,14 @@ install_update_script() {
         return
     fi
 
-    mv "$temp_file" "$SCRIPT_PATH"
-    chmod +x "$SCRIPT_PATH"
+    if ! chmod 755 "$temp_file" || ! mv -fT -- "$temp_file" "$SCRIPT_PATH"; then
+        rm -f -- "$temp_file"
+        echo -e "${RED}脚本文件更新失败${NC}"
+        return 1
+    fi
     create_shortcut_command
 
-    echo -e "${YELLOW}正在更新通知模块...${NC}"
-    download_notification_modules >/dev/null 2>&1 || true
-
     echo -e "${GREEN}脚本已更新到 ${remote_ver}${NC}"
-    echo -e "${GREEN}通知模块已更新${NC}"
     echo -e "${YELLOW}正在重启脚本使新版本生效...${NC}"
     sleep 1
     exec bash "$SCRIPT_PATH"
@@ -3925,7 +3937,7 @@ format_status_message() {
     local daily_total=$(get_daily_total_traffic)
 
     local message="<b>${notification_icon} 端口流量狗 v${SCRIPT_VERSION}</b> | ⏰ ${timestamp}
-了解更多:<code>https://zywe.de</code> | 项目开源:<code>https://github.com/zywe03/realm-xwPF</code>
+了解更多:<code>https://zywe.de</code> | 项目开源:<code>${PROJECT_URL}</code>
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
 $(format_vps_traffic_line "plain")
@@ -3947,7 +3959,7 @@ format_text_status_message() {
     local daily_total=$(get_daily_total_traffic)
 
     local message="${notification_icon} 端口流量狗 v${SCRIPT_VERSION} | ⏰ ${timestamp}
-了解更多: https://zywe.de | 项目开源: https://github.com/zywe03/realm-xwPF
+了解更多: https://zywe.de | 项目开源: ${PROJECT_URL}
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
 $(format_vps_traffic_line "plain")
@@ -3969,7 +3981,7 @@ format_markdown_status_message() {
     local daily_total=$(get_daily_total_traffic)
 
     local message="**${notification_icon} 端口流量狗 v${SCRIPT_VERSION}** | ⏰ ${timestamp}
-了解更多: \`https://zywe.de\` | 项目开源: \`https://github.com/zywe03/realm-xwPF\`
+了解更多: \`https://zywe.de\` | 项目开源: \`${PROJECT_URL}\`
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
 $(format_vps_traffic_line "markdown")
@@ -4121,7 +4133,7 @@ main() {
             --version)
                 echo -e "${BLUE}$SCRIPT_NAME v$SCRIPT_VERSION${NC}"
                 echo -e "${GREEN}了解更多:${NC} https://zywe.de"
-                echo -e "${GREEN}项目开源:${NC} https://github.com/zywe03/realm-xwPF"
+                echo -e "${GREEN}项目开源:${NC} $PROJECT_URL"
                 exit 0
                 ;;
             --install)

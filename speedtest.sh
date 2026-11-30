@@ -8,7 +8,8 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 WHITE='\033[1;37m'
 NC='\033[0m'
-SCRIPT_VERSION="1.0.1"
+SCRIPT_VERSION="1.0.2"
+SCRIPT_URL="https://raw.githubusercontent.com/SatanDS/realm/main/speedtest.sh"
 SHORT_CONNECT_TIMEOUT=5
 SHORT_MAX_TIMEOUT=7
 LONG_CONNECT_TIMEOUT=15
@@ -1165,7 +1166,7 @@ generate_final_report() {
     echo ""
     echo -e "─────────────────────────────────────────────────────────────────"
 
-    echo -e "测试完成时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S') | 脚本开源地址：https://github.com/zywe03/realm-xwPF"
+    echo -e "测试完成时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S') | 脚本开源地址：https://github.com/SatanDS/realm"
     echo -e "${WHITE}按任意键返回主菜单...${NC}"
     read -n 1 -s
 }
@@ -1341,17 +1342,19 @@ show_main_menu() {
 manual_update_script() {
     echo -e "${YELLOW}正在检查脚本更新...${NC}"
 
-    local script_url="https://raw.githubusercontent.com/zywe03/realm-xwPF/main/speedtest.sh"
-    local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT         "$script_url" 2>/dev/null |         grep -E '^SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
+    local remote_ver
+    remote_ver=$(curl -fsSL --connect-timeout "$SHORT_CONNECT_TIMEOUT" --max-time "$SHORT_MAX_TIMEOUT" \
+        "$SCRIPT_URL" | sed -n 's/^SCRIPT_VERSION="\([0-9.]*\)"$/\1/p')
 
-    if [ -z "$remote_ver" ]; then
+    if ! [[ "$remote_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo -e "${RED}✗ 无法获取远端版本，请检查网络连接${NC}"
         read -p "按回车键返回..."
         return
     fi
 
-    if [ "$remote_ver" = "$SCRIPT_VERSION" ]; then
-        echo -e "${GREEN}✓ 脚本已是最新版本 ($SCRIPT_VERSION)${NC}"
+    if [ "$remote_ver" = "$SCRIPT_VERSION" ] ||
+       [ "$(printf '%s\n' "$SCRIPT_VERSION" "$remote_ver" | sort -V | tail -1)" != "$remote_ver" ]; then
+        echo -e "${GREEN}当前版本 $SCRIPT_VERSION 无需更新${NC}"
         read -p "按回车键返回..."
         return
     fi
@@ -1365,10 +1368,11 @@ manual_update_script() {
         return
     fi
 
-    local temp_file=$(mktemp)
-    if download_from_sources "$script_url" "$temp_file"; then
-        mv "$temp_file" "$0"
-        chmod +x "$0"
+    local temp_file
+    temp_file=$(mktemp "${0}.update.XXXXXX") || return 1
+    if download_from_sources "$SCRIPT_URL" "$temp_file" &&
+       grep -Fxq "SCRIPT_VERSION=\"$remote_ver\"" "$temp_file" && bash -n "$temp_file" &&
+       chmod +x "$temp_file" && mv -fT -- "$temp_file" "$0"; then
         echo -e "${GREEN}✓ 脚本已更新到 ${remote_ver}，正在重启...${NC}"
         sleep 1
         exec "$0"
