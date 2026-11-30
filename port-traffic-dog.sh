@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="1.4.5"
+readonly SCRIPT_VERSION="1.4.6"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly CONFIG_DIR="/etc/port-traffic-dog"
@@ -705,13 +705,8 @@ calculate_total_traffic() {
 
 get_port_status_label() {
     local port=$1
-    local port_config=$(jq -r ".ports.\"$port\"" "$CONFIG_FILE" 2>/dev/null)
-
-    # 空 remark 注入 0x01 占位，防止 IFS 空白折叠吞掉字段
     local fields
-    fields=$(printf '%s' "$port_config" | jq -r '[
-        "S",
-        (.remark // "" | if . == "" then "\u0001" else . end),
+    fields=$(jq -r --arg port "$port" '.ports[$port] | ([
         .billing_mode // "double",
         (.bandwidth_limit.enabled // false),
         .bandwidth_limit.rate // "unlimited",
@@ -719,12 +714,13 @@ get_port_status_label() {
         .quota.monthly_limit // "unlimited",
         (.quota.reset_day // "null"),
         (.expiry.expire_date // null)
-    ] | @tsv' 2>/dev/null) || fields=""
+    ] | @tsv), (.remark // "")' "$CONFIG_FILE" 2>/dev/null) || fields=""
 
     local remark billing_mode limit_enabled rate_limit quota_enabled monthly_limit reset_day_raw expire_date_raw
     if [ -n "$fields" ]; then
-        IFS=$'\t' read -r _sentinel remark billing_mode limit_enabled rate_limit quota_enabled monthly_limit reset_day_raw expire_date_raw <<< "$fields"
-        [ "$remark" = $'\x01' ] && remark=""
+        IFS=$'\t' read -r billing_mode limit_enabled rate_limit quota_enabled monthly_limit reset_day_raw expire_date_raw <<< "$fields"
+        remark=""
+        if [[ "$fields" == *$'\n'* ]]; then remark=${fields#*$'\n'}; fi
     else
         remark=""; billing_mode="double"; limit_enabled="false"
         rate_limit="unlimited"; quota_enabled="true"; monthly_limit="unlimited"; reset_day_raw="null"; expire_date_raw="null"
@@ -737,7 +733,7 @@ get_port_status_label() {
 
     local status_tags=()
 
-    if [ -n "$remark" ] && [ "$remark" != "null" ] && [ "$remark" != "" ]; then
+    if [ -n "$remark" ]; then
         status_tags+=("[备注:$remark]")
     fi
 
@@ -1458,7 +1454,7 @@ format_port_list() {
         local input_formatted=$(format_bytes $input_bytes)
 
         if [ "$format_type" = "display" ]; then
-            echo -e "${GREEN}$(get_port_display_name "$port")${NC} | 总流量:${GREEN}$total_formatted${NC} | 上行(入站): ${GREEN}$input_formatted${NC} | 下行(出站):${GREEN}$output_formatted${NC} | ${YELLOW}$status_label${NC}"
+            printf '%b%s%b\n' "${GREEN}$(get_port_display_name "$port")${NC} | 总流量:${GREEN}$total_formatted${NC} | 上行(入站): ${GREEN}$input_formatted${NC} | 下行(出站):${GREEN}$output_formatted${NC} | ${YELLOW}" "$status_label" "$NC"
         elif [ "$format_type" = "markdown" ]; then
             result+="> **$(get_port_display_name "$port")** | 总流量:**${total_formatted}** | 上行:**${input_formatted}** | 下行:**${output_formatted}** | ${status_label}
 "
@@ -1499,7 +1495,7 @@ show_main_menu() {
 
     echo "────────────────────────────────────────────────────────"
 
-    echo -e "${BLUE}1.${NC} 添加/删除端口监控     ${BLUE}2.${NC} 端口限制设置管理"
+    echo -e "${BLUE}1.${NC} 端口监控管理（添加/删除/备注）     ${BLUE}2.${NC} 端口限制设置管理"
     echo -e "${BLUE}3.${NC} 流量重置管理          ${BLUE}4.${NC} 一键导出/导入配置"
     echo -e "${BLUE}5.${NC} 安装依赖(更新)脚本    ${BLUE}6.${NC} 卸载脚本"
     echo -e "${BLUE}7.${NC} 通知管理"
@@ -1521,19 +1517,50 @@ show_main_menu() {
 }
 
 manage_port_monitoring() {
-    echo -e "${BLUE}=== 端口监控管理 ===${NC}"
-    echo "1. 添加端口监控"
-    echo "2. 删除端口监控"
-    echo "0. 返回主菜单"
-    echo
-    read -p "请选择操作 [0-2]: " choice
+    local choice
+    while true; do
+        echo -e "${BLUE}=== 端口监控管理 ===${NC}"
+        echo "1. 添加端口监控"
+        echo "2. 删除端口监控"
+        echo "3. 修改端口备注"
+        echo "0. 返回主菜单"
+        read -r -p "请选择操作 [0-3]: " choice || return 0
+        case $choice in
+            1) add_port_monitoring; return ;;
+            2) remove_port_monitoring; return ;;
+            3) edit_port_remark ;;
+            0) show_main_menu; return ;;
+            *) echo -e "${RED}无效选择${NC}" ;;
+        esac
+    done
+}
 
-    case $choice in
-        1) add_port_monitoring ;;
-        2) remove_port_monitoring ;;
-        0) show_main_menu ;;
-        *) echo -e "${RED}无效选择${NC}"; sleep 1; manage_port_monitoring ;;
-    esac
+edit_port_remark() {
+    local ports port choice remark i
+    local -a items
+    ports=$(get_monitored_ports) || { echo "无法读取监控项。"; return 0; }
+    [ -n "$ports" ] || { echo "暂无监控端口。"; return 0; }
+    mapfile -t items <<< "$ports"
+    for i in "${!items[@]}"; do
+        port=${items[i]}
+        remark=$(jq -r --arg port "$port" '.ports[$port].remark // ""' "$CONFIG_FILE") || { echo "无法读取备注。"; return 0; }
+        printf '%d. %s（%s）\n' "$((i+1))" "$(get_port_display_name "$port")" "${remark:-无备注}"
+    done
+    read -r -p "请选择监控项编号（0 返回）: " choice || return 0
+    case "$choice" in 0|"") return 0 ;; esac
+    for i in "${!items[@]}"; do
+        [ "$choice" = "$((i+1))" ] || continue
+        port=${items[i]}
+        IFS= read -r -p "$(get_port_display_name "$port") 的新备注（直接回车清空）: " remark || return 0
+        if update_config --arg port "$port" --arg remark "$remark" \
+            'select(.ports[$port] | type == "object") | .ports[$port].remark = $remark'; then
+            if [ -n "$remark" ]; then echo "备注已更新。"; else echo "备注已清空。"; fi
+        else
+            echo "保存失败，请检查监控项是否仍存在，以及配置文件是否可写。" >&2
+        fi
+        return 0
+    done
+    echo "编号无效，请从列表中选择。"
 }
 
 add_port_monitoring() {
@@ -1670,11 +1697,15 @@ add_port_monitoring() {
     echo -e "${BLUE}=== 规则备注配置 ===${NC}"
     echo "请输入当前规则备注(可选，直接回车跳过):"
     echo "(多端口排序分别备注使用逗号,分隔)(只输入一个值，应用到所有端口):"
-    read -r -p "备注: " remark_input
+    IFS= read -r -p "备注: " remark_input
 
     local REMARKS=()
     if [ -n "$remark_input" ]; then
-        parse_comma_separated_input "$remark_input" REMARKS
+        if [ "${#valid_ports[@]}" -eq 1 ]; then
+            REMARKS=("$remark_input")
+        else
+            IFS=',' read -ra REMARKS <<< "$remark_input"
+        fi
 
         expand_single_value_to_array REMARKS ${#valid_ports[@]}
         if [ ${#REMARKS[@]} -ne ${#valid_ports[@]} ]; then
@@ -1691,7 +1722,7 @@ add_port_monitoring() {
         local quota=$(echo "${QUOTAS[$i]}" | tr -d ' ')
         local remark=""
         if [ ${#REMARKS[@]} -gt $i ]; then
-            remark=$(echo "${REMARKS[$i]}" | tr -d ' ')
+            remark=${REMARKS[$i]}
         fi
 
         local quota_enabled="true"
