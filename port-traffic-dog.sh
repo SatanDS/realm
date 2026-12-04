@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly SCRIPT_VERSION="1.4.7"
+readonly SCRIPT_VERSION="1.4.8"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly CONFIG_DIR="/etc/port-traffic-dog"
@@ -256,7 +256,7 @@ init_nftables() {
     NFT_TABLE_CACHE=""
     # 表与链已就绪时直接返回，避免无谓触发 nft add
     local existing
-    existing=$(nft list table $family $table_name 2>/dev/null || true)
+    existing=$(nft -n list table "$family" "$table_name" 2>/dev/null || true)
     if [ -n "$existing" ] \
         && grep -q "^[[:space:]]*chain input {" <<< "$existing" \
         && grep -q "^[[:space:]]*chain output {" <<< "$existing" \
@@ -453,7 +453,7 @@ get_nft_table_dump() {
     if [ -z "${NFT_TABLE_CACHE:-}" ]; then
         local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
         local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-        NFT_TABLE_CACHE=$(nft list table $family $table_name 2>/dev/null || true)
+        NFT_TABLE_CACHE=$(nft -n list table "$family" "$table_name" 2>/dev/null || true)
         [ -z "$NFT_TABLE_CACHE" ] && NFT_TABLE_CACHE="MISSING"
     fi
     [ "$NFT_TABLE_CACHE" != "MISSING" ]
@@ -594,8 +594,37 @@ restore_monitoring_if_needed() {
 
     if [ "$need_restore" = "true" ]; then
         restore_traffic_data_from_backup
-        restore_all_monitoring_rules >/dev/null 2>&1 || true
+        restore_all_monitoring_rules >/dev/null || return 1
+        return 0
     fi
+
+    # 计数器完整时，只修复缺失的配额对象或 drop 规则，不重建计数器。
+    local quotas port mode limit name actual expected failed=0
+    local snapshot="$NFT_TABLE_CACHE"
+    quotas=$(jq -r --arg vps "$VPS_PORT_ID" '.ports | to_entries[] |
+        select(.key != $vps and .value.quota.enabled == true and
+               (.value.quota.monthly_limit // "unlimited") != "unlimited") |
+        [.key, (.value.billing_mode // "double"), .value.quota.monthly_limit] | @tsv' "$CONFIG_FILE") || return 1
+    while IFS=$'\t' read -r port mode limit; do
+        [ -n "$port" ] || continue
+        name=$(get_quota_name "$(get_counter_key "$port")")
+        expected=$(port_quota_rules "$port" "$mode" | LC_ALL=C sort) || return 1
+        if actual=$(awk -v name="$name" '
+            $1 == "quota" && $2 == name && $3 == "{" { object = 1 }
+            $1 == "chain" { chain = $2 }
+            $4 == "quota" && $5 == "name" && $6 == "\"" name "\"" && $7 == "drop" {
+                print chain, $1, $2, $3
+            }
+            END { if (!object) exit 1 }
+        ' <<< "$snapshot" | LC_ALL=C sort) && [ "$actual" = "$expected" ]; then
+            continue
+        fi
+        if ! apply_nftables_quota "$port" "$limit"; then
+            echo "端口 $port 的配额规则恢复失败，请检查上方 nft 错误。" >&2
+            failed=1
+        fi
+    done <<< "$quotas"
+    return "$failed"
 }
 
 restore_traffic_data_from_backup() {
@@ -673,7 +702,7 @@ restore_all_monitoring_rules() {
         local quota_enabled=$(jq -r ".ports.\"$port\".quota.enabled // false" "$CONFIG_FILE")
         local monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
         if [ "$quota_enabled" = "true" ] && [ "$monthly_limit" != "unlimited" ]; then
-            apply_nftables_quota "$port" "$monthly_limit"
+            apply_nftables_quota "$port" "$monthly_limit" || return 1
         fi
 
         local limit_enabled=$(jq -r ".ports.\"$port\".bandwidth_limit.enabled // false" "$CONFIG_FILE")
@@ -2191,8 +2220,10 @@ set_port_quota_limit() {
             continue
         fi
 
-        remove_nftables_quota "$port"
-        apply_nftables_quota "$port" "$quota"
+        if ! apply_nftables_quota "$port" "$quota"; then
+            echo "端口 $port 的新配额未生效。" >&2
+            continue
+        fi
 
         local current_monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
         
@@ -2297,9 +2328,14 @@ change_port_billing_mode() {
     esac
     
     local new_display=$([ "$new_mode" = "double" ] && echo "双向" || echo "单向")
+    if [ "$new_mode" = "$current_mode" ]; then
+        echo "已是 $new_display 模式。"
+        change_port_billing_mode
+        return
+    fi
     
     echo
-    echo -e "${YELLOW}正在应用 $new_display 模式...${NC}"
+    echo -e "${YELLOW}正在应用 $new_display 模式，历史计数沿用切换前的数值。${NC}"
     
     local traffic_data=($(get_nftables_counter_data "$target_port"))
     local saved_input=${traffic_data[0]:-0}
@@ -2319,7 +2355,10 @@ change_port_billing_mode() {
     local quota_enabled=$(jq -r ".ports.\"$target_port\".quota.enabled // false" "$CONFIG_FILE")
     local quota_limit=$(jq -r ".ports.\"$target_port\".quota.monthly_limit // \"\"" "$CONFIG_FILE")
     if [ "$quota_enabled" = "true" ] && [ -n "$quota_limit" ] && [ "$quota_limit" != "null" ] && [ "$quota_limit" != "unlimited" ]; then
-        apply_nftables_quota "$target_port" "$quota_limit"
+        if ! apply_nftables_quota "$target_port" "$quota_limit"; then
+            echo "统计方式已修改，配额阻断未同步；请检查上方错误后重新打开 dog。" >&2
+            return 1
+        fi
     fi
     
     echo -e "${GREEN}✓ ${target_label}已应用 $new_display 模式，流量数据已保留${NC}"
@@ -2328,92 +2367,71 @@ change_port_billing_mode() {
     change_port_billing_mode
 }
 
-apply_nftables_quota() {
-    local port=$1
-    local quota_limit=$2
-
-    # 整机配额仅监控告警，不做内核 drop 阻断以防锁死 SSH
-    [ "$port" = "$VPS_PORT_ID" ] && return 0
-
-    NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local quota_name=$(get_quota_name "$counter_key")
-
-    local quota_bytes=$(parse_size_to_bytes "$quota_limit")
-
-    # 以当前已用量作为配额初始 offset，防止配额修改立即误阻断
-    local current_traffic=($(get_nftables_counter_data "$port"))
-    local current_input=${current_traffic[0]}
-    local current_output=${current_traffic[1]}
-    local current_total=$(calculate_total_traffic "$current_input" "$current_output" "$billing_mode")
-
-    nft delete quota $family $table_name $quota_name 2>/dev/null || true
-    nft add quota $family $table_name $quota_name { over $quota_bytes bytes used $current_total bytes } 2>/dev/null || true
-
-    local sel
-    while read -r sel; do
-        [ -z "$sel" ] && continue
-        if [ "$billing_mode" = "double" ]; then
-            nft insert rule $family $table_name input tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name input udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name input tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name input udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-        else
-            nft insert rule $family $table_name output tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-        fi
+# 每次输出来对应一条计费规则；双向模式在内核中对每个方向各计两次。
+port_quota_rules() {
+    local port=$1 mode=$2 sel proto i copies=1
+    [ "$mode" != double ] || copies=2
+    while IFS= read -r sel; do
+        [[ "$sel" =~ ^[0-9]+(-[0-9]+)?$ ]] || return 1
+        for ((i=0; i<copies; i++)); do
+            for proto in tcp udp; do
+                if [ "$mode" = double ]; then
+                    printf '%s\n' "input $proto dport $sel" "forward $proto dport $sel"
+                fi
+                printf '%s\n' "output $proto sport $sel" "forward $proto sport $sel"
+            done
+        done
     done < <(port_selectors "$port")
 }
 
-remove_nftables_quota() {
-    local port=$1
+apply_nftables_quota() {
+    local port=$1 limit=$2
+    [ "$port" != "$VPS_PORT_ID" ] || return 0
 
-    [ "$port" = "$VPS_PORT_ID" ] && return 0
+    local family table key name mode dump batch
+    family=$(jq -er '.nftables.family' "$CONFIG_FILE") || return 1
+    table=$(jq -er '.nftables.table_name' "$CONFIG_FILE") || return 1
+    key=$(get_counter_key "$port") || return 1
+    name=$(get_quota_name "$key")
+    [[ "$family" =~ ^(ip|ip6|inet)$ && "$table" =~ ^[[:alnum:]_-]+$ && "$name" =~ ^[[:alnum:]_]+$ ]] || return 1
+    dump=$(nft -a list table "$family" "$table") || return 1
+    # 引用规则要先于对象删除。整批提交失败时，内核保留原有规则。
+    batch=$(awk -v target="$name" -v prefix="$family $table" '
+        $1 == "chain" { chain=$2 }
+        $1 == "quota" && $2 == target && $3 == "{" { found=1 }
+        index($0, "quota name \"" target "\"") && $(NF-1) == "handle" &&
+            $NF ~ /^[0-9]+$/ && chain ~ /^(input|output|forward)$/ {
+            print "delete rule", prefix, chain, "handle", $NF
+        }
+        END { if (found) print "delete quota", prefix, target }
+    ' <<< "$dump") || return 1
 
+    if [ "$limit" != 0 ]; then
+        local bytes used input output counters spec chain proto dir sel
+        mode=$(jq -er --arg port "$port" '.ports[$port].billing_mode // "double"' "$CONFIG_FILE") || return 1
+        validate_quota "$limit" && bytes=$(parse_size_to_bytes "$limit") && [ "$bytes" -gt 0 ] || return 1
+        counters=$(NFT_TABLE_CACHE="$dump" get_nftables_counter_data "$port") || return 1
+        read -r input output <<< "$counters"
+        [[ "$input" =~ ^[0-9]+$ && "$output" =~ ^[0-9]+$ ]] || return 1
+        used=$(calculate_total_traffic "$input" "$output" "$mode") || return 1
+        # Linux 拒绝 used > limit，等于上限时下一包就会触发 over。
+        [ "$used" -le "$bytes" ] || used=$bytes
+        batch+="${batch:+$'\n'}add quota $family $table $name { over $bytes bytes used $used bytes; }"
+        spec=$(port_quota_rules "$port" "$mode") && [ -n "$spec" ] || return 1
+        while read -r chain proto dir sel; do
+            batch+=$'\n'"insert rule $family $table $chain $proto $dir $sel quota name \"$name\" drop"
+        done <<< "$spec"
+    fi
+
+    if [ -n "$batch" ] && ! nft -f - <<< "$batch"; then
+        echo "端口 $port 的内核配额更新失败，请检查上方 nft 错误。" >&2
+        return 1
+    fi
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local quota_name=$(get_quota_name "$counter_key")
+}
 
-    local deleted_count=0
-    local handles=()
-    mapfile -t handles < <(nft -a list table $family $table_name 2>/dev/null | \
-        grep "quota name \"$quota_name\"" | \
-        sed -n 's/.*# handle \([0-9]\+\)$/\1/p' || true)
-
-    local handle
-    for handle in "${handles[@]}"; do
-        for chain in input output forward; do
-            if nft delete rule $family $table_name $chain handle $handle 2>/dev/null; then
-                deleted_count=$((deleted_count + 1))
-                break
-            fi
-        done
-
-        if [ $deleted_count -ge 150 ]; then
-            break
-        fi
-    done
-
-    nft delete quota $family $table_name "$quota_name" 2>/dev/null || true
+remove_nftables_quota() {
+    apply_nftables_quota "$1" 0
 }
 
 validate_expiry_date() {
@@ -4045,13 +4063,15 @@ send_status_notification() {
 }
 
 ensure_monitoring_state() {
+    local status=0
     mkdir -p "$CONFIG_DIR"
     exec 9>"$CONFIG_DIR/.restore.lock"
     flock 9
     init_nftables
-    restore_monitoring_if_needed
+    restore_monitoring_if_needed || status=$?
     flock -u 9 2>/dev/null || true
     exec 9>&-
+    return "$status"
 }
 
 main() {

@@ -1,0 +1,17 @@
+name: Check port quota
+on:
+  push:
+    paths:
+      - port-traffic-dog.sh
+      - tests/port-quota-linux.sh
+      - .github/workflows/check-port-quota.yml
+permissions:
+  contents: read
+jobs:
+  netfilter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: command -v nft || (sudo apt-get update -qq && sudo apt-get install -y nftables)
+      - run: sudo unshare --net bash tests/port-quota-linux.sh
